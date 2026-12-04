@@ -8,6 +8,7 @@
 ## 功能
 
 - **每轮收尾语音**：注册工具 `voice_say`，模型在最终回复前调用一次，把结论念出来。顺手当「这轮干完了」的语音提示。
+- **两家厂家可切**（2026-12-04 加）：**Breeze**（按音色 ID 合成）｜**面壁 ModelBest**（VoxCPM2，按你上传的录音克隆音色）。设置页顶部一个开关决定播报用谁，另一家的配置留着不丢。
 - **不落盘**：host 侧合成后的字节只经同源路由进浏览器内存 → `Audio` 播放 → `URL.revokeObjectURL`，磁盘上不出现音频文件。
 - **音频标签**：文本里可以写中文方括号标签（`[轻笑] [叹气] [停顿] [耳语] [咂嘴] [哼歌] [冷笑] [闷哼] [咳嗽] [打哈欠]`），由模型直接合成笑声、叹气这类声音；英文场景用圆括号 `(sighs)`。
 - **表演指令**：可选 `instructions` 参数写一句中文表演指令（情景 / 意图 / 情绪强度），配合语速、音量、guidance 一起用。
@@ -44,10 +45,15 @@ git clone https://github.com/pandaman0759/dsh-tts-voice
 | 项 | 说明 |
 | --- | --- |
 | 开启语音播报 | 总开关。关闭后 `voice_say` 不注册，不产生任何请求 |
+| 播报使用 | `Breeze` / `面壁`（ModelBest）。切换即时生效，另一家配置保留 |
 | 每轮总结字数 | 默认 20。模型的写作要求，不截断语音 |
-| 音色 ID | 默认 `voc_8yud7hz7c9q2`，可在 [音色库](https://breezeblue.ai/zh?code=7JXP7Y) 复制 |
+| 音色 ID（Breeze） | 默认 `voc_8yud7hz7c9q2`，可在 [音色库](https://breezeblue.ai/zh?code=7JXP7Y) 复制 |
 | 说话语气 | `instructions`：写情景、意图、情绪强度最有效，中文写，留空则不加指令 |
-| 语速 / 音量 | 0.5–2.0 / 0.01–2.0；1 是原速、原音量 |
+| 语速 / 音量（Breeze） | 0.5–2.0 / 0.01–2.0；1 是原速、原音量 |
+| 面壁 API Key | 合成用。到 [控制台](https://platform.modelbest.cn/console/login?ref=E63D6923) 建 Key，存凭据库 |
+| 面壁 模型 / 端点 | 默认 `VoxCPM2` / `https://api.modelbest.cn` |
+| 面壁 参考音色 | 上传一段录音（自动截前 30 秒 → 转 24k 单声道 16bit wav），面壁按它克隆。存 `<数据目录>/dsh-tts-voice/modelbest-ref.wav` |
+| 面壁 登录 token | 积分与签到用。控制台 F12 → Console → `copy(localStorage.getItem('map_token'))`，粘进设置页（不是 API Key，也不是普通 Cookie） |
 | 允许音频标签 | 关掉后模型只会写纯文本 |
 | API KEY | 存凭据库，不落配置 |
 
@@ -68,16 +74,34 @@ Breeze 站点每天可以领积分，这个插件可以顺手自动领：
 - 签到时刻可以在设置页改（`每天几点签到`，`HH:mm` 格式），也可以直接改进「立即签到」按钮手动触发；
 - 签到额度与小票（今日已领 / 可领多少）显示在设置页顶部大字卡片里。
 
+### 面壁 ModelBest
+
+- 控制台接口（`platform.modelbest.cn/api/...`）只认**登录态 JWT**：`Authorization: Bearer <map_token>`。
+  普通 Cookie（`_frid` / `HWWAFSESID` 这类）和 API Key 都不行，实测一律返回 `10001 登录令牌缺失或无效`；
+- 获取：控制台按 F12 → Console → `copy(localStorage.getItem('map_token'))`，粘到设置页「登录 token」；
+- 有效期一般 6 天左右，设置页会显示「剩 N 小时」，快过期/已过期标黄标红，重粘一次即可；
+- 换天时刻是**北京时间 00:00**（Breeze 是 08:00），所以默认 `00:01` 补签，两家的判定各算各的；
+- 用到的三个接口：`GET /api/billing/account`（`data.balance` / `today_spend` / `month_spend`）、
+  `GET /api/rewards`（`claimed_today` / `daily_checkin_points`）、
+  `POST /api/rewards/daily-checkins`（无 body；已领过返回 `claimed:false`，不是错误）。
+
+**两家都会签**：只要对应的凭证（Breeze 的 Cookie / 面壁 的 token）存在，就到点自动签，跟「播报用哪家」无关。
+
 ## 架构
 
 - Host（`index.js`）：
   - 注册工具 `voice_say`（仅开关打开时）；
   - 内存队列 + `GET /api/dsh-tts-voice/next|audio|ack`：页面取文本、取音频字节、播完回执；
   - `GET|POST /api/dsh-tts-voice/config` 设置读写；`POST /preview` 试听；
-  - `GET|POST /api/dsh-tts-voice/credits` 签到与积分余额；
+  - `GET|POST /api/dsh-tts-voice/credits` 签到与积分余额（Breeze）；
+  - `GET|POST /api/dsh-tts-voice/mb` 余额与签到（面壁）；
+  - `GET|POST /api/dsh-tts-voice/ref` 参考音频上传 / 删除 / 回放（面壁克隆用）；
   - KEY 走 `credentials` 服务；配置走 `configEditor`。
-- Client（`client.js`）：900ms 轮询队列 → 取音频 → `Audio` 播放 → revoke；设置页走 `settings.section` slot。
-- 合成请求：`POST https://api.breeze.blue/v1/text-to-speech/{voice_id}?output_format=mp3`，`xi-api-key` 头，body `{text, model_id, language_code, instructions?, voice_settings?}`。
+- Client（`client.js`）：900ms 轮询队列 → 取音频 → `Audio` 播放 → revoke；设置页走 `settings.section` slot，顶部两个 TAB（Breeze / 面壁）。
+- 合成请求（按 `vendor` 分流）：
+  - Breeze：`POST https://api.breeze.blue/v1/text-to-speech/{voice_id}?output_format=mp3`，`xi-api-key` 头，body `{text, model_id, language_code, instructions?, voice_settings?}`；
+  - 面壁：`POST {mbBase}/v1/audio/speech`，`Authorization: Bearer <key>`，body `{model, input, voice, response_format:'wav', ref_audio, instructions?}`，
+    响应是 **SSE** 分片（`data:{"audio":"<base64>"}`），逐段解码拼字节；`[DONE]` 之后服务端不关连接，必须主动 break。
 
 ## 隐私
 

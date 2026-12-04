@@ -4,8 +4,16 @@
       config:
         enabled: true
         maxChars: 20
+        # 播报用哪家：breeze | modelbest
+        vendor: breeze
         voiceId: 'voc_8yud7hz7c9q2'
         modelId: 'breeze-tts-2-multilingual'
         languageCode: 'zh'
         autoCheckIn: true
         checkInAt: '08:01'
+        # ---- 面壁 ModelBest ----
+        mbBase: 'https://api.modelbest.cn'
+        mbModel: 'VoxCPM2'
+        mbAutoCheckIn: true
+        # 面壁按北京时间 00:00 换天，所以默认 00:01 补一次
+        mbCheckInAt: '00:01'

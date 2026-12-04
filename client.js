@@ -2,7 +2,9 @@
 //
 // 1) 播放器：轮询 host 的待播队列，取音频字节用 Blob URL 播放，播完 ack + revoke。
 //    音频从不落盘，也从不进 localStorage / IndexedDB。
-// 2) 设置页：总开关、总结字数上限、音色 ID、API Key、获取链接。
+// 2) 设置页：总开关 / 总结字数 / 音频标签（两家共用），厂家开关（Breeze / 面壁），
+//    两个 TAB 各自一套设置与积分签到卡片；面壁还支持上传参考音频做音色克隆
+//    （浏览器端重采样成 24k 单声道 wav 再传给 host）。
 
 window.__ModuleLoader__.load({
   id: '@local/dsh-tts-voice',
@@ -64,6 +66,46 @@ window.__ModuleLoader__.load({
       heroNumber: { fontSize: '34px', fontWeight: 700, lineHeight: 1.05, fontVariantNumeric: 'tabular-nums' },
       heroUnit: { fontSize: '13px', opacity: 0.7, paddingBottom: '4px' },
       heroMeta: { fontSize: '12px', opacity: 0.66 },
+      tabs: {
+        display: 'flex',
+        gap: '4px',
+        borderBottom: '1px solid rgba(127,127,127,0.22)',
+      },
+      tab: {
+        font: 'inherit',
+        fontSize: '13px',
+        padding: '7px 14px',
+        marginBottom: '-1px',
+        border: 'none',
+        borderBottom: '2px solid transparent',
+        background: 'transparent',
+        color: 'inherit',
+        cursor: 'pointer',
+        opacity: 0.62,
+      },
+      tabOn: { opacity: 1, fontWeight: 600, borderBottomColor: 'currentColor' },
+      pill: {
+        display: 'inline-block',
+        fontSize: '11px',
+        lineHeight: 1.6,
+        padding: '1px 8px',
+        borderRadius: '999px',
+        background: 'rgba(127,127,127,0.16)',
+        whiteSpace: 'nowrap',
+      },
+      pillOk: { background: 'rgba(90,170,90,0.20)', color: '#5aa05a' },
+      pillWarn: { background: 'rgba(217,167,42,0.18)', color: '#c99a20' },
+      card: {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+        padding: '12px 14px',
+        borderRadius: '10px',
+        background: 'rgba(127,127,127,0.07)',
+        border: '1px solid rgba(127,127,127,0.16)',
+      },
+      warn: { fontSize: '12px', color: '#c99a20' },
+      small: { fontSize: '11px', opacity: 0.58, margin: 0 },
     }
 
     async function playOnce(blobUrl) {
@@ -215,15 +257,162 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function toNumber(value, fallback) {
+      const parsed = Number(value)
+      return Number.isFinite(parsed) ? parsed : fallback
+    }
+
+    function errText(error) {
+      if (!error) return '未知错误'
+      return error.message ? error.message : String(error)
+    }
+
+    // ── 参考音色：浏览器端把任意音频转成 24kHz 单声道 16bit 的裸 wav ─────────────
+    const REF_MAX_SEC = 30
+    const REF_SAMPLE_RATE = 24000
+    const REF_MAX_BYTES = 30 * 1024 * 1024
+
+    // 44 字节 WAV 头 + 16bit PCM 小端
+    function pcmToWav(samples, sampleRate) {
+      const dataSize = samples.length * 2
+      const buffer = new ArrayBuffer(44 + dataSize)
+      const view = new DataView(buffer)
+      const writeText = (offset, text) => {
+        for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i))
+      }
+      writeText(0, 'RIFF')
+      view.setUint32(4, 36 + dataSize, true)
+      writeText(8, 'WAVE')
+      writeText(12, 'fmt ')
+      view.setUint32(16, 16, true)
+      view.setUint16(20, 1, true) // PCM
+      view.setUint16(22, 1, true) // 单声道
+      view.setUint32(24, sampleRate, true)
+      view.setUint32(28, sampleRate * 2, true)
+      view.setUint16(32, 2, true)
+      view.setUint16(34, 16, true)
+      writeText(36, 'data')
+      view.setUint32(40, dataSize, true)
+      let offset = 44
+      for (let i = 0; i < samples.length; i += 1) {
+        let value = samples[i]
+        if (!Number.isFinite(value)) value = 0
+        if (value > 1) value = 1
+        if (value < -1) value = -1
+        view.setInt16(offset, value < 0 ? value * 0x8000 : value * 0x7fff, true)
+        offset += 2
+      }
+      return buffer
+    }
+
+    // 不能 String.fromCharCode(...bytes) 一次性展开：几十万参数会爆栈，按 32KB 分块。
+    function bufferToBase64(buffer) {
+      const bytes = new Uint8Array(buffer)
+      const chunk = 0x8000
+      let binary = ''
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+      }
+      return window.btoa(binary)
+    }
+
+    // 解码 → 截前 30 秒 → 重采样成 24k 单声道 → 16bit wav → base64
+    async function buildRefAudio(file) {
+      if (!file) throw new Error('没拿到文件')
+      if (file.size && file.size > REF_MAX_BYTES) throw new Error('文件太大（上限 30MB），剪一小段再传')
+      const AudioCtx = window.AudioContext || window.webkitAudioContext
+      if (!AudioCtx) throw new Error('这个浏览器不支持音频解码')
+      const raw = await file.arrayBuffer()
+      const decoder = new AudioCtx()
+      let decoded = null
+      try {
+        decoded = await new Promise((resolve, reject) => {
+          // decodeAudioData 会把传进去的 buffer 吃掉，必须给副本
+          const pending = decoder.decodeAudioData(raw.slice(0), resolve, reject)
+          if (pending && typeof pending.then === 'function') pending.then(resolve, reject)
+        })
+      } catch (error) {
+        throw new Error('解不开这个音频文件（换成 mp3 / wav / m4a 再试）')
+      } finally {
+        try {
+          await decoder.close()
+        } catch (error) {
+          // 忽略：上下文可能已经被回收
+        }
+      }
+      if (!decoded || !decoded.length) throw new Error('音频是空的')
+      const sec = Math.min(REF_MAX_SEC, decoded.duration || decoded.length / decoded.sampleRate)
+      const frames = Math.max(1, Math.floor(sec * REF_SAMPLE_RATE))
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext
+      let mono = null
+      if (typeof OfflineCtx === 'function') {
+        // 重采样和立体声降混都交给离屏上下文（内部走浮点，不会像手算那样削波）
+        const offline = new OfflineCtx(1, frames, REF_SAMPLE_RATE)
+        const source = offline.createBufferSource()
+        source.buffer = decoded
+        source.connect(offline.destination)
+        source.start(0)
+        const rendered = await offline.startRendering()
+        mono = rendered.getChannelData(0)
+      } else {
+        // 个别环境没有 OfflineAudioContext：退化只取第一声道，长度用最近邻对齐
+        const first = decoded.getChannelData(0)
+        mono = new Float32Array(frames)
+        const step = first.length / frames
+        for (let i = 0; i < frames; i += 1) {
+          const index = Math.floor(i * step)
+          mono[i] = first[index < first.length ? index : first.length - 1] || 0
+        }
+      }
+      let peak = 0
+      let energy = 0
+      for (let i = 0; i < mono.length; i += 1) {
+        const value = mono[i]
+        const abs = value < 0 ? -value : value
+        if (abs > peak) peak = abs
+        energy += value * value
+      }
+      if (!(peak > 0.0005)) throw new Error('这段音频几乎是静音，换一段说话清楚的再传')
+      if (peak > 0.98) {
+        // 已经贴顶的先降下来，别让 16bit 编码再削一次（削波不可逆）
+        const gain = 0.95 / peak
+        for (let i = 0; i < mono.length; i += 1) mono[i] *= gain
+      }
+      return {
+        sec: Math.round(sec * 10) / 10,
+        base64: bufferToBase64(pcmToWav(mono, REF_SAMPLE_RATE)),
+        rms: Math.sqrt(energy / Math.max(1, mono.length)),
+      }
+    }
+
+    const VENDOR_BREEZE = 'breeze'
+    const VENDOR_MB = 'mb'
+    const DEFAULT_VOICE_ID = 'voc_8yud7hz7c9q2'
+    const DEFAULT_MODEL_ID = 'breeze-tts-2-multilingual'
+    const DEFAULT_MB_MODEL = 'VoxCPM2'
+    const DEFAULT_MB_BASE = 'https://api.modelbest.cn'
+    const DEFAULT_TONE = '语气轻快、俏皮，像跟熟人随口聊天，句子短，句尾自然收住。'
+    const MB_KEY_LINK = 'https://platform.modelbest.cn/console/login?ref=E63D6923'
+
     function VoiceSettings() {
       const [loaded, setLoaded] = React.useState(false)
+      const [tab, setTab] = React.useState(VENDOR_BREEZE)
+
+      // 两家共用
       const [enabled, setEnabled] = React.useState(true)
       const [maxChars, setMaxChars] = React.useState('20')
-      const [voiceId, setVoiceId] = React.useState('voc_8yud7hz7c9q2')
-      const [instructions, setInstructions] = React.useState('语气轻快、俏皮，像跟熟人随口聊天，句子短，句尾自然收住。')
+      const [audioTags, setAudioTags] = React.useState(true)
+      const [vendor, setVendor] = React.useState(VENDOR_BREEZE)
+
+      // Breeze
+      const [voiceId, setVoiceId] = React.useState(DEFAULT_VOICE_ID)
+      const [modelId, setModelId] = React.useState(DEFAULT_MODEL_ID)
+      const [instructions, setInstructions] = React.useState(DEFAULT_TONE)
       const [speed, setSpeed] = React.useState('1')
       const [volume, setVolume] = React.useState('0.9')
-      const [audioTags, setAudioTags] = React.useState(true)
+      const [keyInput, setKeyInput] = React.useState('')
+      const [keyState, setKeyState] = React.useState({ configured: false, masked: '', source: 'none' })
+      const [voiceLink, setVoiceLink] = React.useState(VOICE_LINK)
       const [autoCheckIn, setAutoCheckIn] = React.useState(true)
       const [checkInAt, setCheckInAt] = React.useState('08:01')
       const [siteCookieInput, setSiteCookieInput] = React.useState('')
@@ -231,28 +420,118 @@ window.__ModuleLoader__.load({
       const [creditState, setCreditState] = React.useState({ lastCheckInDate: '', state: null })
       const [credits, setCredits] = React.useState(null)
       const [creditsNote, setCreditsNote] = React.useState('')
-      const [keyInput, setKeyInput] = React.useState('')
-      const [keyState, setKeyState] = React.useState({ configured: false, masked: '', source: 'none' })
+
+      // 面壁
+      const [mbKeyInput, setMbKeyInput] = React.useState('')
+      const [mbKeyState, setMbKeyState] = React.useState({ configured: false, masked: '', source: 'none' })
+      const [mbTokenInput, setMbTokenInput] = React.useState('')
+      const [mbTokenState, setMbTokenState] = React.useState({ configured: false })
+      const [mbModel, setMbModel] = React.useState(DEFAULT_MB_MODEL)
+      const [mbInstructions, setMbInstructions] = React.useState(DEFAULT_TONE)
+      const [mbBase, setMbBase] = React.useState(DEFAULT_MB_BASE)
+      const [mbRef, setMbRef] = React.useState({ configured: false })
+      const [mbAutoCheckIn, setMbAutoCheckIn] = React.useState(true)
+      const [mbCheckInAt, setMbCheckInAt] = React.useState('00:01')
+      const [mbLastCheckInDate, setMbLastCheckInDate] = React.useState('')
+      const [mbInfo, setMbInfo] = React.useState(null)
+      const [mbKeyLink, setMbKeyLink] = React.useState(MB_KEY_LINK)
+      const [refBusy, setRefBusy] = React.useState(false)
+      const [refPlaying, setRefPlaying] = React.useState(false)
+      const [refNote, setRefNote] = React.useState('')
+
+      // 通用
       const [status, setStatus] = React.useState('')
       const [error, setError] = React.useState('')
       const [busy, setBusy] = React.useState(false)
       const [trying, setTrying] = React.useState(false)
       const [checking, setChecking] = React.useState(false)
+      const [mbChecking, setMbChecking] = React.useState(false)
+      const fileRef = React.useRef(null)
 
       const applyState = React.useCallback((data) => {
         if (!data) return
         setEnabled(data.enabled !== false)
         setMaxChars(String(data.maxChars ?? 20))
-        setVoiceId(data.voiceId || 'voc_8yud7hz7c9q2')
+        setAudioTags(data.audioTags !== false)
+        setVendor(data.vendor === VENDOR_MB ? VENDOR_MB : VENDOR_BREEZE)
+        setVoiceId(data.voiceId || DEFAULT_VOICE_ID)
+        setModelId(data.modelId || DEFAULT_MODEL_ID)
         if (typeof data.instructions === 'string') setInstructions(data.instructions)
         setSpeed(String(data.speed ?? 1))
         setVolume(String(data.volume ?? 0.9))
-        setAudioTags(data.audioTags !== false)
         setAutoCheckIn(data.autoCheckIn !== false)
         setCheckInAt(data.checkInAt || '08:01')
         if (data.siteCookie) setSiteCookieState(data.siteCookie)
         setCreditState((prev) => ({ ...prev, lastCheckInDate: data.lastCheckInDate || '' }))
         setKeyState(data.key || { configured: false, masked: '', source: 'none' })
+        if (data.voiceLink) setVoiceLink(data.voiceLink)
+        setMbModel(data.mbModel || DEFAULT_MB_MODEL)
+        if (typeof data.mbInstructions === 'string') setMbInstructions(data.mbInstructions)
+        setMbBase(data.mbBase || DEFAULT_MB_BASE)
+        setMbRef(data.mbRef || { configured: false })
+        setMbKeyState(data.mbKey || { configured: false, masked: '', source: 'none' })
+        setMbTokenState(data.mbToken || { configured: false })
+        setMbAutoCheckIn(data.mbAutoCheckIn !== false)
+        setMbCheckInAt(data.mbCheckInAt || '00:01')
+        setMbLastCheckInDate(data.mbLastCheckInDate || '')
+        if (data.mbKeyLink) setMbKeyLink(data.mbKeyLink)
+      }, [])
+
+      const postConfig = React.useCallback(
+        async (patch) => {
+          const response = await fetch(`${PREFIX}/config`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(patch),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          applyState(data)
+          return data
+        },
+        [applyState],
+      )
+
+      const refreshConfig = React.useCallback(async () => {
+        try {
+          const response = await fetch(`${PREFIX}/config`, { headers: { accept: 'application/json' } })
+          const data = await response.json().catch(() => ({}))
+          if (response.ok) applyState(data)
+        } catch (err) {
+          // 静默：这只是后台刷新，失败了不打扰
+        }
+      }, [applyState])
+
+      const refreshCredits = React.useCallback(async (force = false) => {
+        try {
+          const response = await fetch(`${PREFIX}/credits${force ? '?force=1' : ''}`, {
+            headers: { accept: 'application/json' },
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          if (data.credits) setCredits(data.credits)
+          setCreditsNote(data.creditsNote || '')
+          if (data.cookie) setSiteCookieState(data.cookie)
+          if (data.lastCheckInDate) setCreditState((prev) => ({ ...prev, lastCheckInDate: data.lastCheckInDate }))
+          if (data.state && data.state.at) setCreditState((prev) => ({ ...prev, state: data.state }))
+        } catch (err) {
+          setCreditsNote(`读取积分失败：${errText(err)}`)
+        }
+      }, [])
+
+      const refreshMb = React.useCallback(async () => {
+        try {
+          const response = await fetch(`${PREFIX}/mb`, { headers: { accept: 'application/json' } })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          setMbInfo(data)
+          if (data.token) setMbTokenState(data.token)
+          if (data.autoCheckIn != null) setMbAutoCheckIn(data.autoCheckIn !== false)
+          if (data.checkInAt) setMbCheckInAt(data.checkInAt)
+          if (data.lastCheckInDate) setMbLastCheckInDate(data.lastCheckInDate)
+        } catch (err) {
+          setMbInfo({ note: `读取面壁积分失败：${errText(err)}` })
+        }
       }, [])
 
       React.useEffect(() => {
@@ -260,83 +539,121 @@ window.__ModuleLoader__.load({
         fetch(`${PREFIX}/config`, { headers: { accept: 'application/json' } })
           .then((response) => response.json())
           .then((data) => {
-            if (alive) {
-              applyState(data)
-              setLoaded(true)
-            }
+            if (!alive) return
+            applyState(data)
+            // 打开设置页时先落在正在用的那家 TAB 上
+            setTab(data && data.vendor === VENDOR_MB ? VENDOR_MB : VENDOR_BREEZE)
+            setLoaded(true)
           })
           .catch((err) => {
-            if (alive) setError(`读取设置失败：${err && err.message ? err.message : err}`)
+            if (!alive) return
+            setError(`读取设置失败：${errText(err)}`)
           })
         return () => {
           alive = false
         }
       }, [applyState])
 
-      const save = React.useCallback(async () => {
+      React.useEffect(() => {
+        const timer = setTimeout(() => {
+          void refreshCredits(false)
+          void refreshMb()
+        }, 800)
+        return () => clearTimeout(timer)
+      }, [refreshCredits, refreshMb])
+
+      async function save() {
         setBusy(true)
         setStatus('')
         setError('')
         try {
           const body = {
             enabled,
-            maxChars: Number(maxChars),
-            voiceId: voiceId.trim(),
-            instructions: instructions.trim(),
-            speed: Number(speed),
-            volume: Number(volume),
+            maxChars: toNumber(maxChars, 20),
             audioTags,
+            vendor,
+            voiceId: voiceId.trim(),
+            modelId: modelId.trim(),
+            instructions: instructions.trim(),
+            speed: toNumber(speed, 1),
+            volume: toNumber(volume, 0.9),
             autoCheckIn,
             checkInAt,
+            mbModel: mbModel.trim(),
+            mbInstructions: mbInstructions.trim(),
+            mbBase: mbBase.trim(),
+            mbAutoCheckIn,
+            mbCheckInAt,
           }
           if (keyInput.trim()) body.apiKey = keyInput.trim()
           if (siteCookieInput.trim()) body.siteCookie = siteCookieInput.trim()
-          const response = await fetch(`${PREFIX}/config`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(body),
-          })
-          const data = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          applyState(data)
+          const wantsMbKey = Boolean(mbKeyInput.trim())
+          const wantsMbToken = Boolean(mbTokenInput.trim())
+          if (wantsMbKey) body.mbApiKey = mbKeyInput.trim()
+          if (wantsMbToken) body.mbToken = mbTokenInput.trim()
+          await postConfig(body)
           setKeyInput('')
           setSiteCookieInput('')
+          setMbKeyInput('')
+          setMbTokenInput('')
           setStatus('已保存')
+          // 新粘的登录 token 要落库之后才能查到余额
+          if (wantsMbToken) void refreshMb()
         } catch (err) {
-          setError(`保存失败：${err && err.message ? err.message : err}`)
+          setError(`保存失败：${errText(err)}`)
         } finally {
           setBusy(false)
         }
-      }, [applyState, enabled, keyInput, siteCookieInput, autoCheckIn, checkInAt, maxChars, voiceId, instructions, speed, volume, audioTags])
+      }
 
-      const clearKey = React.useCallback(async () => {
+      // 只改一小块配置（清 Key、切厂家这种）：统一走这里，失败只落红字，不炸整块设置页
+      async function runPatch(patch, okText, failText) {
         setBusy(true)
         setError('')
+        setStatus('')
         try {
-          const response = await fetch(`${PREFIX}/config`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ clearKey: true }),
-          })
-          const data = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          applyState(data)
-          setStatus('KEY 已清除')
+          await postConfig(patch)
+          if (okText) setStatus(okText)
+          return true
         } catch (err) {
-          setError(`操作失败：${err && err.message ? err.message : err}`)
+          setError(`${failText || '操作失败'}：${errText(err)}`)
+          return false
         } finally {
           setBusy(false)
         }
-      }, [applyState])
+      }
 
-      const preview = React.useCallback(async () => {
+      async function chooseVendor(next) {
+        if (next === vendor || busy) return
+        const previous = vendor
+        setVendor(next)
+        setError('')
+        setStatus('')
+        setBusy(true)
+        try {
+          await postConfig({ vendor: next })
+          setStatus(`播报已改用${next === VENDOR_MB ? '面壁' : 'Breeze'}`)
+        } catch (err) {
+          setVendor(previous)
+          setError(`切换失败：${errText(err)}`)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function preview() {
         setTrying(true)
         setError('')
         try {
+          // host 的 /preview 按配置里的厂家合成，所以先把厂家对齐到当前 TAB
+          if (vendor !== tab) await postConfig({ vendor: tab })
           const response = await fetch(`${PREFIX}/preview`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ text: '语音播报试听，一二三四五。', instructions: instructions.trim() }),
+            body: JSON.stringify({
+              text: '语音播报试听，一二三四五。',
+              instructions: (tab === VENDOR_MB ? mbInstructions : instructions).trim(),
+            }),
           })
           if (!response.ok) {
             const data = await response.json().catch(() => ({}))
@@ -350,54 +667,60 @@ window.__ModuleLoader__.load({
             URL.revokeObjectURL(url)
           }
         } catch (err) {
-          setError(`试听失败：${err && err.message ? err.message : err}`)
+          setError(`试听失败：${errText(err)}`)
         } finally {
           setTrying(false)
         }
-      }, [])
+      }
 
-      const refreshCredits = React.useCallback(async (force = false) => {
-        try {
-          const response = await fetch(`${PREFIX}/credits${force ? '?force=1' : ''}`, { headers: { accept: 'application/json' } })
-          const data = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          if (data.credits) setCredits(data.credits)
-          setCreditsNote(data.creditsNote || '')
-          if (data.cookie) setSiteCookieState(data.cookie)
-          if (data.lastCheckInDate) setCreditState((prev) => ({ ...prev, lastCheckInDate: data.lastCheckInDate }))
-          if (data.state && data.state.at) setCreditState((prev) => ({ ...prev, state: data.state }))
-        } catch (err) {
-          setCreditsNote(`读取积分失败：${err && err.message ? err.message : err}`)
-        }
-      }, [])
-
-      const checkInNow = React.useCallback(async () => {
+      async function checkInNow() {
         setChecking(true)
         setStatus('')
         setError('')
         try {
-          const response = await fetch(`${PREFIX}/credits`, { method: 'POST', headers: { accept: 'application/json' } })
+          const response = await fetch(`${PREFIX}/credits`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({}),
+          })
           const data = await response.json().catch(() => ({}))
           if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          if (data.state) setCreditState((prev) => ({ ...prev, state: data.state, lastCheckInDate: data.date || prev.lastCheckInDate }))
+          if (data.state) {
+            setCreditState((prev) => ({ ...prev, state: data.state, lastCheckInDate: data.date || prev.lastCheckInDate }))
+          }
           if (data.ok) setStatus(data.note || '签到完成')
           else setError(data.reason || data.note || '签到没成功')
           await refreshCredits(true)
         } catch (err) {
-          setError(`签到失败：${err && err.message ? err.message : err}`)
+          setError(`签到失败：${errText(err)}`)
         } finally {
           setChecking(false)
         }
-      }, [refreshCredits])
+      }
 
-      React.useEffect(() => {
-        const timer = setTimeout(() => {
-          void refreshCredits(false)
-        }, 800)
-        return () => clearTimeout(timer)
-      }, [refreshCredits])
+      async function checkInMbNow() {
+        setMbChecking(true)
+        setStatus('')
+        setError('')
+        try {
+          const response = await fetch(`${PREFIX}/mb`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({}),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          if (data.ok) setStatus(data.note || '面壁签到完成')
+          else setError(data.note || data.reason || '签到没成功')
+          await refreshMb()
+        } catch (err) {
+          setError(`签到失败：${errText(err)}`)
+        } finally {
+          setMbChecking(false)
+        }
+      }
 
-      const pasteCookie = React.useCallback(async () => {
+      async function pasteCookie() {
         try {
           const text = await navigator.clipboard.readText()
           if (text && text.trim()) {
@@ -405,34 +728,147 @@ window.__ModuleLoader__.load({
             setStatus('已从剪贴板读入，记得点「保存」')
           } else setError('剪贴板是空的')
         } catch (err) {
-          setError(`读剪贴板失败：${err && err.message ? err.message : err}（可以手动粘贴）`)
+          setError(`读剪贴板失败：${errText(err)}（可以手动粘贴）`)
         }
-      }, [])
+      }
 
-      const clearCookie = React.useCallback(async () => {
-        setBusy(true)
+      async function onPickFile(event) {
+        const target = event && event.target
+        const file = target && target.files ? target.files[0] : null
+        if (target) target.value = ''
+        if (!file) return
+        setRefBusy(true)
+        setRefNote('')
         setError('')
+        setStatus('')
         try {
-          const response = await fetch(`${PREFIX}/config`, {
+          const built = await buildRefAudio(file)
+          const response = await fetch(`${PREFIX}/ref`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ clearSiteCookie: true }),
+            body: JSON.stringify({ name: file.name, sec: built.sec, wavBase64: built.base64 }),
           })
           const data = await response.json().catch(() => ({}))
           if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          applyState(data)
-          setStatus('站点 Cookie 已清除')
+          if (data && data.mbRef) setMbRef(data.mbRef)
+          setStatus(`参考音色已更新：${file.name} · ${built.sec} 秒`)
+          await refreshConfig()
         } catch (err) {
-          setError(`操作失败：${err && err.message ? err.message : err}`)
+          setRefNote(errText(err))
         } finally {
-          setBusy(false)
+          setRefBusy(false)
         }
-      }, [applyState])
+      }
 
-      return h(
+      async function playRef() {
+        setRefPlaying(true)
+        setRefNote('')
+        try {
+          await playOnce(`${PREFIX}/ref?t=${Date.now()}`)
+        } catch (err) {
+          setRefNote(`试听失败：${errText(err)}`)
+        } finally {
+          setRefPlaying(false)
+        }
+      }
+
+      async function clearRef() {
+        setRefBusy(true)
+        setRefNote('')
+        setError('')
+        setStatus('')
+        try {
+          const response = await fetch(`${PREFIX}/ref`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ clear: true }),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          setMbRef(data && data.mbRef ? data.mbRef : { configured: false })
+          setStatus('参考音色已删除')
+        } catch (err) {
+          setRefNote(`删除失败：${errText(err)}`)
+        } finally {
+          setRefBusy(false)
+        }
+      }
+
+      const readyBreeze = Boolean(keyState.configured)
+      const mbMissing = []
+      if (!mbKeyState.configured) mbMissing.push('API Key')
+      if (!mbRef.configured) mbMissing.push('参考音色')
+      const readyMb = mbMissing.length === 0
+      const activeReady = vendor === VENDOR_MB ? readyMb : readyBreeze
+      const activeReadyText = activeReady
+        ? '已就绪'
+        : vendor === VENDOR_MB
+          ? `未就绪 · 缺${mbMissing.join('、')}`
+          : '未就绪 · 缺 API Key'
+
+      const vendorButton = (value, label) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            key: value,
+            style:
+              vendor === value
+                ? {
+                    ...css.button,
+                    fontWeight: 600,
+                    background: 'rgba(127,127,127,0.20)',
+                    borderColor: 'rgba(127,127,127,0.55)',
+                  }
+                : css.button,
+            disabled: busy,
+            'aria-pressed': vendor === value,
+            onClick: () => {
+              void chooseVendor(value)
+            },
+          },
+          label,
+        )
+
+      const tabButton = (value, label) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            key: value,
+            role: 'tab',
+            'aria-selected': tab === value,
+            style: tab === value ? { ...css.tab, ...css.tabOn } : css.tab,
+            onClick: () => setTab(value),
+          },
+          label,
+        )
+
+      const tokenBadge = () => {
+        if (!mbTokenState || !mbTokenState.configured) return h('span', { style: css.pill }, '未填写')
+        const raw = mbTokenState.hoursLeft
+        const hours = raw == null ? NaN : Number(raw)
+        if (!Number.isFinite(hours)) {
+          return h('span', { style: css.pill }, mbTokenState.expiresAt ? `到 ${mbTokenState.expiresAt}` : '已保存')
+        }
+        if (hours <= 0) {
+          return h(
+            'span',
+            { style: { ...css.pill, color: '#d9534f', background: 'rgba(217,83,79,0.14)' } },
+            '已过期，重新登一次',
+          )
+        }
+        return h(
+          'span',
+          { style: hours < 12 ? { ...css.pill, ...css.pillWarn } : { ...css.pill, ...css.pillOk } },
+          `剩 ${hours.toFixed(1)} 小时`,
+        )
+      }
+
+      const panelBreeze = h(
         'div',
-        { style: css.box },
-        autoCheckIn && siteCookieState.configured
+        { style: { display: 'flex', flexDirection: 'column', gap: '16px' }, role: 'tabpanel' },
+        siteCookieState.configured
           ? h(
               'div',
               { style: css.hero },
@@ -465,71 +901,38 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: css.col },
-          h('div', { style: css.title }, '回复语音播报'),
-          h(
-            'p',
-            { style: css.hint },
-            '每轮回复结束前，大肥鱼会把结论压成一句话交给语音念出来；音频只在内存里过一手，不落盘、播完即删。',
-          ),
-        ),
-        h('hr', { style: css.divider }),
-        h(
-          'div',
-          { style: css.row },
-          h(
-            'div',
-            { style: css.col },
-            h('div', { style: css.title }, '开启语音播报'),
-            h('p', { style: css.hint }, '关掉之后连 voice_say 工具都不会出现，也不会发出任何请求。'),
-          ),
-          h('input', {
-            type: 'checkbox',
-            style: css.check,
-            checked: enabled,
-            onChange: (event) => setEnabled(Boolean(event.target.checked)),
-            'aria-label': '开启语音播报',
-          }),
-        ),
-        h(
-          'div',
-          { style: css.row },
-          h(
-            'div',
-            { style: css.col },
-            h('div', { style: css.title }, '每轮总结字数（给大肥鱼看的要求）'),
-            h('p', { style: css.hint }, '按每轮真正的结论写，不是寒暄。这是大肥鱼写作时的字数要求，不会拿去截断语音——超了照样整句播，只会在结果里提示它写短点。'),
-          ),
-          h('input', {
-            type: 'number',
-            min: 1,
-            max: 200,
-            style: { ...css.input, minWidth: '88px', width: '88px' },
-            value: maxChars,
-            onChange: (event) => setMaxChars(event.target.value),
-            'aria-label': '每轮最多字数',
-          }),
-        ),
-        h(
-          'div',
-          { style: css.col },
           h('div', { style: css.title }, '音色 ID'),
           h('input', {
             type: 'text',
             style: css.input,
             value: voiceId,
             onChange: (event) => setVoiceId(event.target.value),
-            placeholder: 'voc_8yud7hz7c9q2',
+            placeholder: DEFAULT_VOICE_ID,
             spellCheck: false,
           }),
           h(
             'p',
             { style: css.hint },
             '默认是 ',
-            h('code', null, 'voc_8yud7hz7c9q2'),
+            h('code', null, DEFAULT_VOICE_ID),
             '。想换音色可以到 ',
-            h('a', { href: VOICE_LINK, target: '_blank', rel: 'noreferrer', style: css.link }, 'breezeblue.ai 音色库'),
+            h('a', { href: voiceLink, target: '_blank', rel: 'noreferrer', style: css.link }, 'breezeblue.ai 音色库'),
             ' 复制音色 ID 粘进来。',
           ),
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.title }, '模型'),
+          h('input', {
+            type: 'text',
+            style: css.input,
+            value: modelId,
+            onChange: (event) => setModelId(event.target.value),
+            placeholder: DEFAULT_MODEL_ID,
+            spellCheck: false,
+          }),
+          h('p', { style: css.hint }, '默认 ', h('code', null, DEFAULT_MODEL_ID), '，一般不用改。'),
         ),
         h(
           'div',
@@ -588,27 +991,6 @@ window.__ModuleLoader__.load({
             'aria-label': '音量',
           }),
         ),
-        h(
-          'div',
-          { style: css.row },
-          h(
-            'div',
-            { style: css.col },
-            h('div', { style: css.title }, '允许音频标签'),
-            h(
-              'p',
-              { style: css.hint },
-              '开启后大肥鱼会在句子里加方括号标签，如 [轻笑]、[叹气]、[停顿]、[耳语]，由模型合成成笑声、叹息这类声音。',
-            ),
-          ),
-          h('input', {
-            type: 'checkbox',
-            style: css.check,
-            checked: audioTags,
-            onChange: (event) => setAudioTags(Boolean(event.target.checked)),
-            'aria-label': '允许音频标签',
-          }),
-        ),
         h('hr', { style: css.divider }),
         h(
           'div',
@@ -627,7 +1009,7 @@ window.__ModuleLoader__.load({
             'p',
             { style: css.hint },
             'KEY 存在 DSH 的凭据库里，不会写进配置或日志。还没有 KEY？',
-            h('a', { href: VOICE_LINK, target: '_blank', rel: 'noreferrer', style: css.link }, '点击获取 API'),
+            h('a', { href: voiceLink, target: '_blank', rel: 'noreferrer', style: css.link }, '点击获取 API'),
             keyState.configured
               ? h(
                   'span',
@@ -640,7 +1022,7 @@ window.__ModuleLoader__.load({
                       style: css.link,
                       onClick: (event) => {
                         event.preventDefault()
-                        if (!busy) clearKey()
+                        if (!busy) void runPatch({ clearKey: true }, 'KEY 已清除', '操作失败')
                       },
                     },
                     '清除已保存的 KEY',
@@ -649,93 +1031,99 @@ window.__ModuleLoader__.load({
               : null,
           ),
         ),
-        h('hr', { style: css.divider }),
         h(
           'div',
-          { style: css.col },
-        h(
-          'div',
-          { style: css.row },
-          h('div', { style: css.title }, '每日签到领积分'),
-          creditsNote ? h('span', { style: css.bad }, creditsNote) : null,
-        ),
+          { style: css.card },
+          h(
+            'div',
+            { style: css.row },
+            h('div', { style: css.title }, '每日签到领积分'),
+            creditsNote ? h('span', { style: css.bad }, creditsNote) : null,
+          ),
           h(
             'p',
             { style: css.hint },
             '每天到点自动去 breezeblue.ai 点一次签到（默认 08:01，站点早八点开放）。软件整天开着也会准时签，过了点才打开会立刻补签一次。签到接口只认网站登录态 Cookie，不认 API KEY，所以要单独填一次 Cookie（大约能用一两个月，过期了这里会提示）。',
           ),
-        ),
-        h(
-          'div',
-          { style: css.row },
           h(
             'div',
-            { style: css.col },
-            h('div', { style: css.title }, '每天定时自动签到'),
-            h('p', { style: css.hint }, `上次处理：${creditState.lastCheckInDate || '还没签过'}`),
+            { style: css.row },
+            h(
+              'div',
+              { style: css.col },
+              h('div', { style: css.title }, '每天定时自动签到'),
+              h('p', { style: css.hint }, `上次处理：${creditState.lastCheckInDate || '还没签过'}`),
+            ),
+            h('input', {
+              type: 'checkbox',
+              style: css.check,
+              checked: autoCheckIn,
+              onChange: (event) => setAutoCheckIn(Boolean(event.target.checked)),
+              'aria-label': '每天定时自动签到',
+            }),
           ),
-          h('input', {
-            type: 'checkbox',
-            style: css.check,
-            checked: autoCheckIn,
-            onChange: (event) => setAutoCheckIn(Boolean(event.target.checked)),
-            'aria-label': '每天定时自动签到',
-          }),
-        ),
-        h(
-          'div',
-          { style: css.row },
+          h(
+            'div',
+            { style: css.row },
+            h(
+              'div',
+              { style: css.col },
+              h('div', { style: css.title }, '每天几点签到'),
+              h(
+                'p',
+                { style: css.hint },
+                '服务端按分钟对表：到点签一次，电脑休眠醒来后也会立刻补上；失败 15 分钟内不重复打接口。',
+              ),
+            ),
+            h('input', {
+              type: 'time',
+              style: { ...css.input, minWidth: 0, width: '110px', opacity: autoCheckIn ? 1 : 0.5 },
+              value: checkInAt,
+              disabled: !autoCheckIn,
+              onChange: (event) => setCheckInAt(event.target.value || '08:01'),
+              'aria-label': '每天自动签到的时刻',
+            }),
+          ),
           h(
             'div',
             { style: css.col },
-            h('div', { style: css.title }, '每天几点签到'),
+            h('div', { style: css.title }, '站点 Cookie'),
+            h('textarea', {
+              style: { ...css.input, minHeight: '54px', resize: 'vertical', fontFamily: 'monospace', fontSize: '12px' },
+              value: siteCookieInput,
+              onChange: (event) => setSiteCookieInput(event.target.value),
+              placeholder: siteCookieState.configured
+                ? '已保存 Cookie（重新粘贴会覆盖）'
+                : '粘贴整段 Cookie：name=value; name2=value2',
+              spellCheck: false,
+            }),
             h(
               'p',
               { style: css.hint },
-              '服务端按分钟对表：到点签一次，电脑休眠醒来后也会立刻补上；失败 15 分钟内不重复打接口。',
-            ),
-          ),
-          h('input', {
-            type: 'time',
-            style: { ...css.input, minWidth: '0', width: '110px', opacity: autoCheckIn ? 1 : 0.5 },
-            value: checkInAt,
-            disabled: !autoCheckIn,
-            onChange: (event) => setCheckInAt(event.target.value || '08:01'),
-            'aria-label': '每天自动签到的时刻',
-          }),
-        ),
-        h(
-          'div',
-          { style: css.col },
-          h('div', { style: css.title }, '站点 Cookie'),
-          h('textarea', {
-            style: { ...css.input, minHeight: '54px', resize: 'vertical', fontFamily: 'monospace', fontSize: '12px' },
-            value: siteCookieInput,
-            onChange: (event) => setSiteCookieInput(event.target.value),
-            placeholder: siteCookieState.configured ? '已保存 Cookie（重新粘贴会覆盖）' : '粘贴整段 Cookie：name=value; name2=value2',
-            spellCheck: false,
-          }),
-          h(
-            'p',
-            { style: css.hint },
-            '获取方式：浏览器登录 breezeblue.ai → F12 → Network → 随便点一个 /api 请求 → Request Headers 里复制整行 Cookie。',
-            h(
-              'a',
-              { href: `${VOICE_LINK}`, target: '_blank', rel: 'noreferrer', style: css.link },
-              '  先去登录站点',
+              '获取方式：浏览器登录 breezeblue.ai → F12 → Network → 随便点一个 /api 请求 → Request Headers 里复制整行 Cookie。',
+              h('a', { href: voiceLink, target: '_blank', rel: 'noreferrer', style: css.link }, '  先去登录站点'),
             ),
           ),
           h(
             'div',
-            { style: { ...css.row, justifyContent: 'flex-start', gap: '10px' } },
-            h('button', { type: 'button', style: css.button, disabled: busy, onClick: pasteCookie }, '从剪贴板读取'),
+            { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+            h('button', { type: 'button', style: css.button, disabled: busy, onClick: () => void pasteCookie() }, '从剪贴板读取'),
             h(
               'button',
-              { type: 'button', style: css.button, disabled: busy || checking, onClick: checkInNow },
+              { type: 'button', style: css.button, disabled: busy || checking, onClick: () => void checkInNow() },
               checking ? '签到中…' : '立即签到',
             ),
             siteCookieState.configured
-              ? h('button', { type: 'button', style: css.button, disabled: busy, onClick: clearCookie }, '清除 Cookie')
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    style: css.button,
+                    disabled: busy,
+                    onClick: () => void runPatch({ clearSiteCookie: true }, '站点 Cookie 已清除', '操作失败'),
+                  },
+                  '清除 Cookie',
+                )
               : null,
           ),
           creditState.state
@@ -746,19 +1134,431 @@ window.__ModuleLoader__.load({
               )
             : null,
         ),
+      )
+
+      const panelMb = h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: '16px' }, role: 'tabpanel' },
         h(
           'div',
-          { style: { ...css.row, justifyContent: 'flex-start', gap: '10px' } },
+          { style: css.hero },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'baseline', gap: '8px' } },
+            h('div', { style: css.heroNumber }, mbInfo && mbInfo.balance != null ? String(mbInfo.balance) : '—'),
+            h('div', { style: css.heroUnit }, '元余额'),
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '2px', alignItems: 'flex-end' } },
+            h(
+              'div',
+              { style: css.heroMeta },
+              mbInfo
+                ? mbInfo.claimedToday
+                  ? `今天已签到${mbInfo.checkinPoints ? ` · 得 ${mbInfo.checkinPoints} 点` : ''}`
+                  : '今天还没签到'
+                : '读取中…',
+            ),
+            mbInfo && (mbInfo.todaySpend != null || mbInfo.monthSpend != null)
+              ? h(
+                  'div',
+                  { style: css.heroMeta },
+                  `今日消耗 ${mbInfo.todaySpend == null ? '—' : mbInfo.todaySpend} · 本月 ${
+                    mbInfo.monthSpend == null ? '—' : mbInfo.monthSpend
+                  }`,
+                )
+              : null,
+            mbInfo && mbInfo.note ? h('div', { style: css.heroMeta }, mbInfo.note) : null,
+          ),
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h(
+            'div',
+            { style: css.row },
+            h('div', { style: css.title }, 'API Key'),
+            h(
+              'span',
+              { style: mbKeyState.configured ? { ...css.pill, ...css.pillOk } : css.pill },
+              mbKeyState.configured ? `已保存 ${mbKeyState.masked}` : '未填写',
+            ),
+          ),
+          h('input', {
+            type: 'password',
+            style: css.input,
+            value: mbKeyInput,
+            onChange: (event) => setMbKeyInput(event.target.value),
+            placeholder: mbKeyState.configured ? '已保存（留空则不改）' : '粘贴面壁 API Key',
+            spellCheck: false,
+            autoComplete: 'off',
+          }),
+          h(
+            'p',
+            { style: css.hint },
+            '合成语音用，存在 DSH 凭据库里，不写配置、不进日志。还没有？',
+            h('a', { href: mbKeyLink, target: '_blank', rel: 'noreferrer', style: css.link }, '去面壁控制台拿一个'),
+            mbKeyState.configured
+              ? h(
+                  'span',
+                  null,
+                  ' · ',
+                  h(
+                    'a',
+                    {
+                      href: '#',
+                      style: css.link,
+                      onClick: (event) => {
+                        event.preventDefault()
+                        if (!busy) void runPatch({ clearMbKey: true }, '面壁 Key 已清除', '操作失败')
+                      },
+                    },
+                    '清除已保存的 Key',
+                  ),
+                )
+              : null,
+          ),
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.title }, '模型'),
+          h('input', {
+            type: 'text',
+            style: css.input,
+            value: mbModel,
+            onChange: (event) => setMbModel(event.target.value),
+            placeholder: DEFAULT_MB_MODEL,
+            spellCheck: false,
+          }),
+          h('p', { style: css.hint }, '默认 ', h('code', null, DEFAULT_MB_MODEL), '（带音色克隆的那一档），一般不用改。'),
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.title }, '说话语气'),
+          h('textarea', {
+            style: { ...css.input, minHeight: '62px', resize: 'vertical', lineHeight: '1.5' },
+            value: mbInstructions,
+            onChange: (event) => setMbInstructions(event.target.value),
+            placeholder: '例：语气轻快、俏皮，像跟熟人随口聊天，句子短。',
+            spellCheck: false,
+          }),
+          h('p', { style: css.hint }, '面壁这边单独存一份，和 Breeze 的语气互不影响；留空则不加指令。'),
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.title }, '端点'),
+          h('input', {
+            type: 'text',
+            style: css.input,
+            value: mbBase,
+            onChange: (event) => setMbBase(event.target.value),
+            placeholder: DEFAULT_MB_BASE,
+            spellCheck: false,
+          }),
+          h('p', { style: css.small }, `高级项，一般不用动。默认 ${DEFAULT_MB_BASE}。`),
+        ),
+        h('hr', { style: css.divider }),
+        h(
+          'div',
+          { style: css.card },
+          h(
+            'div',
+            { style: css.row },
+            h(
+              'div',
+              { style: css.col },
+              h('div', { style: css.title }, '参考音色（音色克隆）'),
+              h(
+                'p',
+                { style: css.hint },
+                mbRef && mbRef.configured
+                  ? `现在用的是 ${mbRef.name || '未命名'} · ${mbRef.sec == null ? '?' : mbRef.sec} 秒`
+                  : '还没上传。传一小段 10–30 秒、干净的说话录音，面壁按这个音色念。',
+              ),
+            ),
+            h(
+              'span',
+              { style: mbRef && mbRef.configured ? { ...css.pill, ...css.pillOk } : css.pill },
+              mbRef && mbRef.configured ? '已配置' : '未配置',
+            ),
+          ),
+          h(
+            'div',
+            { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+            h('input', {
+              ref: fileRef,
+              type: 'file',
+              accept: 'audio/*',
+              style: { display: 'none' },
+              onChange: onPickFile,
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: css.button,
+                disabled: refBusy,
+                onClick: () => {
+                  if (fileRef.current) fileRef.current.click()
+                },
+              },
+              refBusy ? '处理中…' : mbRef && mbRef.configured ? '换一段' : '上传音频',
+            ),
+            mbRef && mbRef.configured
+              ? h(
+                  'button',
+                  { type: 'button', style: css.button, disabled: refBusy || refPlaying, onClick: () => void playRef() },
+                  refPlaying ? '播放中…' : '试听',
+                )
+              : null,
+            mbRef && mbRef.configured
+              ? h('button', { type: 'button', style: css.button, disabled: refBusy, onClick: () => void clearRef() }, '删除')
+              : null,
+          ),
+          h(
+            'p',
+            { style: css.small },
+            '上传前会在浏览器里转成 24kHz 单声道 wav（只截前 30 秒），原文件不会上传，也不落盘。',
+          ),
+          refNote ? h('div', { style: css.bad }, refNote) : null,
+        ),
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.row }, h('div', { style: css.title }, '登录 token'), tokenBadge()),
+          h('input', {
+            type: 'password',
+            style: css.input,
+            value: mbTokenInput,
+            onChange: (event) => setMbTokenInput(event.target.value),
+            placeholder: mbTokenState.configured ? '已保存（留空则不改）' : '粘贴面壁控制台的登录 token',
+            spellCheck: false,
+            autoComplete: 'off',
+          }),
+          h(
+            'p',
+            { style: css.hint },
+            '查余额和每日签到都靠它（只认登录态，API Key 查不了账）。有效期一般只有几天，剩余不到 12 小时这里会标黄，过期标红，重新登一次粘新的即可。',
+            mbTokenState.configured
+              ? h(
+                  'span',
+                  null,
+                  ' · ',
+                  h(
+                    'a',
+                    {
+                      href: '#',
+                      style: css.link,
+                      onClick: (event) => {
+                        event.preventDefault()
+                        if (!busy) void runPatch({ clearMbToken: true }, '面壁 token 已清除', '操作失败')
+                      },
+                    },
+                    '清除已保存的 token',
+                  ),
+                )
+              : null,
+          ),
+        ),
+        h(
+          'div',
+          { style: css.card },
+          h(
+            'div',
+            { style: css.row },
+            h('div', { style: css.title }, '每日签到'),
+            h(
+              'span',
+              { style: mbInfo && mbInfo.claimedToday ? { ...css.pill, ...css.pillOk } : css.pill },
+              mbInfo
+                ? mbInfo.claimedToday
+                  ? `今日已签${mbInfo.rewardDate ? ` · ${mbInfo.rewardDate}` : ''}`
+                  : '今日未签'
+                : '读取中…',
+            ),
+          ),
+          h(
+            'p',
+            { style: css.hint },
+            '面壁控制台每天能领一次积分，靠登录 token 签到。到点自动签，过点补签；余额和消耗是签到接口顺带读回来的。',
+          ),
+          h(
+            'div',
+            { style: css.row },
+            h(
+              'div',
+              { style: css.col },
+              h('div', { style: css.title }, '每天定时自动签到'),
+              h('p', { style: css.hint }, `上次处理：${mbLastCheckInDate || '还没签过'}`),
+            ),
+            h('input', {
+              type: 'checkbox',
+              style: css.check,
+              checked: mbAutoCheckIn,
+              onChange: (event) => setMbAutoCheckIn(Boolean(event.target.checked)),
+              'aria-label': '面壁每天定时自动签到',
+            }),
+          ),
+          h(
+            'div',
+            { style: css.row },
+            h(
+              'div',
+              { style: css.col },
+              h('div', { style: css.title }, '每天几点签到'),
+              h('p', { style: css.hint }, '服务端按分钟对表，到点签一次；失败短时间内不重复打接口。'),
+            ),
+            h('input', {
+              type: 'time',
+              style: { ...css.input, minWidth: 0, width: '110px', opacity: mbAutoCheckIn ? 1 : 0.5 },
+              value: mbCheckInAt,
+              disabled: !mbAutoCheckIn,
+              onChange: (event) => setMbCheckInAt(event.target.value || '00:01'),
+              'aria-label': '面壁每天自动签到的时刻',
+            }),
+          ),
+          h(
+            'div',
+            { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+            h(
+              'button',
+              { type: 'button', style: css.button, disabled: busy || mbChecking, onClick: () => void checkInMbNow() },
+              mbChecking ? '签到中…' : '立即签到',
+            ),
+            h('button', { type: 'button', style: css.button, disabled: busy || mbChecking, onClick: () => void refreshMb() }, '刷新余额'),
+          ),
+          mbInfo && mbInfo.note ? h('p', { style: css.warn }, mbInfo.note) : null,
+          h(
+            'p',
+            { style: css.hint },
+            '还没有面壁账号？',
+            h('a', { href: mbKeyLink, target: '_blank', rel: 'noreferrer', style: css.link }, '用这个链接注册'),
+            '，控制台里能拿 API Key 和登录 token。',
+          ),
+        ),
+      )
+
+      return h(
+        'div',
+        { style: css.box },
+        h(
+          'div',
+          { style: css.col },
+          h('div', { style: css.title }, '回复语音播报'),
+          h(
+            'p',
+            { style: css.hint },
+            '每轮回复结束前，大肥鱼会把结论压成一句话交给语音念出来；音频只在内存里过一手，不落盘、播完即删。',
+          ),
+        ),
+        h('hr', { style: css.divider }),
+        h(
+          'div',
+          { style: css.row },
+          h(
+            'div',
+            { style: css.col },
+            h('div', { style: css.title }, '开启语音播报'),
+            h('p', { style: css.hint }, '关掉之后连 voice_say 工具都不会出现，也不会发出任何请求。'),
+          ),
+          h('input', {
+            type: 'checkbox',
+            style: css.check,
+            checked: enabled,
+            onChange: (event) => setEnabled(Boolean(event.target.checked)),
+            'aria-label': '开启语音播报',
+          }),
+        ),
+        h(
+          'div',
+          { style: css.row },
+          h(
+            'div',
+            { style: css.col },
+            h('div', { style: css.title }, '每轮总结字数（给大肥鱼看的要求）'),
+            h(
+              'p',
+              { style: css.hint },
+              '按每轮真正的结论写，不是寒暄。这是大肥鱼写作时的字数要求，不会拿去截断语音——超了照样整句播，只会在结果里提示它写短点。',
+            ),
+          ),
+          h('input', {
+            type: 'number',
+            min: 1,
+            max: 200,
+            style: { ...css.input, minWidth: '88px', width: '88px' },
+            value: maxChars,
+            onChange: (event) => setMaxChars(event.target.value),
+            'aria-label': '每轮最多字数',
+          }),
+        ),
+        h(
+          'div',
+          { style: css.row },
+          h(
+            'div',
+            { style: css.col },
+            h('div', { style: css.title }, '允许音频标签'),
+            h(
+              'p',
+              { style: css.hint },
+              '开启后大肥鱼会在句子里加方括号标签，如 [轻笑]、[叹气]、[停顿]、[耳语]，由模型合成成笑声、叹息这类声音（只对 Breeze 生效）。',
+            ),
+          ),
+          h('input', {
+            type: 'checkbox',
+            style: css.check,
+            checked: audioTags,
+            onChange: (event) => setAudioTags(Boolean(event.target.checked)),
+            'aria-label': '允许音频标签',
+          }),
+        ),
+        h('hr', { style: css.divider }),
+        h(
+          'div',
+          { style: css.row },
+          h(
+            'div',
+            { style: css.col },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+              h('div', { style: css.title }, '播报使用'),
+              h('div', { style: { display: 'flex', gap: '6px' } }, vendorButton(VENDOR_BREEZE, 'Breeze'), vendorButton(VENDOR_MB, '面壁')),
+            ),
+            h('p', { style: css.hint }, '这句总结交给哪家念。两家的凭据可以都填着，点一下就切，改完立刻生效。'),
+          ),
+          h(
+            'span',
+            {
+              style: activeReady
+                ? { ...css.pill, ...css.pillOk }
+                : { ...css.pill, ...css.pillWarn },
+            },
+            activeReadyText,
+          ),
+        ),
+        h('div', { style: css.tabs, role: 'tablist' }, tabButton(VENDOR_BREEZE, 'Breeze'), tabButton(VENDOR_MB, '面壁')),
+        tab === VENDOR_MB ? panelMb : panelBreeze,
+        h('hr', { style: css.divider }),
+        h(
+          'div',
+          { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
           h(
             'button',
-            { type: 'button', style: css.button, disabled: busy || !loaded, onClick: save },
+            { type: 'button', style: css.button, disabled: busy || !loaded, onClick: () => void save() },
             busy ? '保存中…' : '保存',
           ),
           h(
             'button',
-            { type: 'button', style: css.button, disabled: trying, onClick: preview },
+            { type: 'button', style: css.button, disabled: trying, onClick: () => void preview() },
             trying ? '试听中…' : '试听一句',
           ),
+          h('span', { style: css.small }, `试听按 ${tab === VENDOR_MB ? '面壁' : 'Breeze'} 合成，顺手把播报厂家切过去`),
         ),
         status ? h('div', { style: css.ok }, status) : null,
         error ? h('div', { style: css.bad }, error) : null,

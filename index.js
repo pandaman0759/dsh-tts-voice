@@ -11,6 +11,27 @@ const PREFIX = '/api/dsh-tts-voice'
 const VOICE_LINK = 'https://breezeblue.ai/zh?code=7JXP7Y'
 const ENTRY_ID = 'dsh-tts-voice'
 
+/**
+ * 面壁 ModelBest —— 第二家语音厂家（2026-12-04 加）。
+ *
+ * 跟 Breeze 的两处根本差别：
+ *  · 合成吃**参考音频**（`ref_audio` 只收 `data:audio/wav;base64,…`，≤5MiB），
+ *    不是"音色 ID"；所以设置页要能上传一段录音，存在本地数据目录里。
+ *  · 积分/签到走**控制台接口**（`platform.modelbest.cn/api/...`），只认
+ *    登录态 JWT（浏览器 localStorage 里的 `map_token`，`Authorization: Bearer`），
+ *    不认 API Key、也不认普通 Cookie（实测：给 WAF cookie 一律 10001 登录令牌无效）。
+ */
+const MB_API_BASE = 'https://api.modelbest.cn'
+const MB_CONSOLE_BASE = 'https://platform.modelbest.cn'
+const MB_KEY_REF = 'MODELBEST_TTS_API_KEY'
+const MB_TOKEN_REF = 'MODELBEST_SITE_TOKEN'
+const MB_KEY_LINK = 'https://platform.modelbest.cn/console/login?ref=E63D6923'
+/** 参考音频落在 DSH 数据目录下的这个子目录 / 文件名（一个 App 一份）。 */
+const REF_DIR_NAME = 'dsh-tts-voice'
+const REF_FILE = 'modelbest-ref.wav'
+/** 面壁签到按北京时间 00:00 换天（Breeze 是 08:00），所以默认 00:01 补一次。 */
+const MB_DEFAULT_CHECK_IN_AT = '00:01'
+
 /** Breeze 单个请求的硬上限（未审批账号 1000 字符）。 */
 const MAX_REQUEST_CHARS = 900
 /** 一条待播文本最多等多久（秒），超时直接丢弃。 */
@@ -22,6 +43,9 @@ const QUEUE_MAX = 12
 let chimeBuffer = null
 
 import { CHIME_BASE64, CHIME_MIME } from './chime.js'
+import { promises as fsp } from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
 
 export const inject = ['tools', 'webServer']
 
@@ -145,6 +169,8 @@ export function apply(ctx, config) {
     const volume = Number(c.volume)
     return {
       enabled: c.enabled !== false,
+      /** 播报用哪家：breeze | modelbest（设置页顶部那个开关） */
+      vendor: c.vendor === 'modelbest' ? 'modelbest' : 'breeze',
       maxChars: Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 20,
       voiceId: typeof c.voiceId === 'string' && c.voiceId.trim() ? c.voiceId.trim() : 'voc_8yud7hz7c9q2',
       modelId: typeof c.modelId === 'string' && c.modelId.trim() ? c.modelId.trim() : 'breeze-tts-2-multilingual',
@@ -159,6 +185,23 @@ export function apply(ctx, config) {
       autoCheckIn: c.autoCheckIn !== false,
       checkInAt: CHECK_IN_AT_RE.test(String(c.checkInAt ?? '')) ? String(c.checkInAt) : DEFAULT_CHECK_IN_AT,
       lastCheckInDate: typeof c.lastCheckInDate === 'string' ? c.lastCheckInDate : '',
+      // ---- 面壁（ModelBest）那一套 ----
+      mbBase:
+        typeof c.mbBase === 'string' && c.mbBase.trim()
+          ? c.mbBase.trim().replace(/\/+$/, '')
+          : MB_API_BASE,
+      mbModel: typeof c.mbModel === 'string' && c.mbModel.trim() ? c.mbModel.trim() : 'VoxCPM2',
+      mbInstructions:
+        typeof c.mbInstructions === 'string' && c.mbInstructions.trim()
+          ? c.mbInstructions.trim()
+          : '语气轻快、俏皮，像跟熟人随口聊天，句子短，句尾自然收住。',
+      mbAutoCheckIn: c.mbAutoCheckIn !== false,
+      mbCheckInAt: CHECK_IN_AT_RE.test(String(c.mbCheckInAt ?? ''))
+        ? String(c.mbCheckInAt)
+        : MB_DEFAULT_CHECK_IN_AT,
+      mbLastCheckInDate: typeof c.mbLastCheckInDate === 'string' ? c.mbLastCheckInDate : '',
+      mbRefName: typeof c.mbRefName === 'string' ? c.mbRefName : '',
+      mbRefSec: Number.isFinite(Number(c.mbRefSec)) ? Number(c.mbRefSec) : 0,
     }
   }
 
@@ -182,6 +225,121 @@ export function apply(ctx, config) {
     if (!key) return ''
     if (key.length <= 8) return `${key.slice(0, 2)}****`
     return `${key.slice(0, 4)}****${key.slice(-4)}`
+  }
+
+  /* ------------------------------------------------------ 面壁：凭据 / token */
+
+  async function resolveMbKey() {
+    const credentials = ctx.get('credentials')
+    if (credentials) {
+      try {
+        const resolved = await credentials.resolve(MB_KEY_REF)
+        if (resolved && resolved.value) return resolved.value.trim()
+      } catch (error) {
+        log('warn', `读取面壁 Key 失败：${String(error && error.message ? error.message : error)}`)
+      }
+    }
+    const fromConfig = typeof config?.mbApiKey === 'string' ? config.mbApiKey.trim() : ''
+    if (fromConfig) return fromConfig
+    return (process.env.MODELBEST_API_KEY || '').trim()
+  }
+
+  /**
+   * 面壁控制台的登录令牌（`localStorage.map_token`，JWT）。
+   * ⛔ 积分/签到只认它：API Key 与普通 Cookie 都会被判 10001「登录令牌缺失或无效」。
+   */
+  async function resolveMbToken() {
+    const credentials = ctx.get('credentials')
+    if (!credentials) return ''
+    try {
+      const resolved = await credentials.resolve(MB_TOKEN_REF)
+      return resolved && typeof resolved.value === 'string' ? resolved.value.trim() : ''
+    } catch {
+      return ''
+    }
+  }
+
+  /** 从 JWT 里读 exp；拿不到就 null（设置页据此提示「还剩几小时」）。 */
+  function jwtExp(token) {
+    const parts = String(token || '').split('.')
+    if (parts.length < 2) return null
+    try {
+      const payload = parts[1].replace(/-/g, '+').replace(/_/g, '/')
+      const padded = payload.padEnd(Math.ceil(payload.length / 4) * 4, '=')
+      const json = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'))
+      return typeof json.exp === 'number' ? json.exp * 1000 : null
+    } catch {
+      return null
+    }
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0')
+
+  async function tokenStatus() {
+    const token = await resolveMbToken()
+    if (!token) return { configured: false, expiresAt: '', hoursLeft: null }
+    const exp = jwtExp(token)
+    if (!exp) return { configured: true, expiresAt: '', hoursLeft: null }
+    const d = new Date(exp)
+    return {
+      configured: true,
+      expiresAt: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
+      hoursLeft: Math.round(((exp - Date.now()) / 3_600_000) * 10) / 10,
+    }
+  }
+
+  /* ------------------------------------------------------ 面壁：参考音频 */
+
+  const refDir = () => path.join(process.env.DSH_DATA_DIR || path.join(os.homedir(), '.dsh', 'data'), REF_DIR_NAME)
+  const refPath = () => path.join(refDir(), REF_FILE)
+
+  /** 读参考音频成 data URI（面壁的 `ref_audio` 只认这个形态）；没有就空串。 */
+  async function readRefDataUri() {
+    try {
+      const buf = await fsp.readFile(refPath())
+      if (!buf.length) return ''
+      return `data:audio/wav;base64,${buf.toString('base64')}`
+    } catch {
+      return ''
+    }
+  }
+
+  async function refExists() {
+    try {
+      const stat = await fsp.stat(refPath())
+      return stat.size
+    } catch {
+      return 0
+    }
+  }
+
+  async function refStatus() {
+    const c = settings()
+    const size = await refExists()
+    return { configured: size > 0, name: size > 0 ? c.mbRefName : '', sec: size > 0 ? c.mbRefSec : 0, bytes: size }
+  }
+
+  /**
+   * 保存参考音频（浏览器那边已经转成 24k 单声道 16bit wav 再 base64 上来）。
+   * ⛔ 面壁 `ref_audio` 上限 5MiB（base64 后再塞进 JSON，太大必被拒），这里先卡住。
+   */
+  async function saveRef(base64) {
+    const buf = Buffer.from(String(base64 || ''), 'base64')
+    if (!buf.length) throw new Error('音频是空的')
+    if (buf.length > 5 * 1024 * 1024) {
+      throw new Error(`参考音频 ${(buf.length / 1048576).toFixed(1)}MB，面壁上限 5MB，换短一点的`)
+    }
+    await fsp.mkdir(refDir(), { recursive: true })
+    await fsp.writeFile(refPath(), buf)
+    return buf.length
+  }
+
+  async function clearRef() {
+    try {
+      await fsp.unlink(refPath())
+    } catch {
+      /* 本来就没有 */
+    }
   }
 
   function sweep() {
@@ -223,10 +381,8 @@ export function apply(ctx, config) {
     return item
   }
 
-  async function synthesize(text, instructions) {
-    const c = settings()
-    const key = await resolveKey()
-    if (!key) throw new Error('未配置 Breeze API Key')
+  /** Breeze：音色 ID + 整段 mp3（非流式端点）。 */
+  async function synthesizeBreeze(text, instructions, c, key) {
     const url = `${API_BASE}/v1/text-to-speech/${encodeURIComponent(c.voiceId)}?output_format=mp3`
     const direction = (typeof instructions === 'string' && instructions.trim() ? instructions.trim() : c.instructions || '').slice(0, 1000)
     const payload = {
@@ -236,36 +392,127 @@ export function apply(ctx, config) {
       voice_settings: { speed: c.speed, volume: c.volume, guidance_scale: 2 },
     }
     if (direction) payload.instructions = direction
-    // 合成失败重试一次：短时间内连着两句话时 Breeze 偶尔会限流或超时，
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'xi-api-key': key,
+        'content-type': 'application/json',
+        accept: 'audio/mpeg',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(90_000),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      const error = new Error(`Breeze ${response.status}：${detail.slice(0, 300)}`)
+      error.status = response.status
+      throw error
+    }
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.length === 0) throw new Error('Breeze 返回了空音频')
+    return { buffer, contentType: response.headers.get('content-type') || 'audio/mpeg' }
+  }
+
+  /**
+   * 面壁 ModelBest：VoxCPM2 + 参考音频，**SSE 分片**返回。
+   *
+   * ⛔ 三个必须按它来的点（tavern / 鲸鱼娘那边都踩过）：
+   *    ① 它是 SSE：逐行 `data: {"audio":"<base64 分片>"}`，最后可能有 `data:[DONE]`；
+   *    ② `[DONE]` 之后服务端**保留连接**，reader 永远不 done → 必须主动 break；
+   *    ③ 分片各自是独立 base64（末尾可能带 `=` 填充）→ 逐段解码再拼字节，别拼字符串；
+   *       并且「没收到 [DONE] 但流自然结束」是正常的，只有一片都没收到才算失败。
+   */
+  async function synthesizeModelBest(text, instructions, c, key) {
+    const ref = await readRefDataUri()
+    if (!ref) {
+      throw new Error('面壁要参考音频：设置页 → 面壁 → 参考音色，上传一段录音')
+    }
+    const direction = (typeof instructions === 'string' && instructions.trim() ? instructions.trim() : c.mbInstructions || '').slice(0, 1000)
+    const payload = {
+      model: c.mbModel,
+      input: text.slice(0, 2000),
+      voice: 'default',
+      response_format: 'wav',
+      ref_audio: ref,
+    }
+    if (direction) payload.instructions = direction
+    const response = await fetch(`${c.mbBase}/v1/audio/speech`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'content-type': 'application/json',
+        accept: 'text/event-stream',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(120_000),
+    })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => '')
+      const error = new Error(`面壁 ${response.status}：${detail.slice(0, 300)}`)
+      error.status = response.status
+      throw error
+    }
+    const reader = response.body?.getReader()
+    const parts = []
+    if (!reader) {
+      const all = await response.text()
+      for (const m of all.matchAll(/"audio"\s*:\s*"([^"]+)"/g)) parts.push(Buffer.from(m[1], 'base64'))
+    } else {
+      const decoder = new TextDecoder()
+      let buf = ''
+      outer: while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buf += decoder.decode(value, { stream: true })
+        let nl
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (!line.startsWith('data:')) continue
+          const payloadLine = line.slice(5).trim()
+          if (!payloadLine) continue
+          if (payloadLine === '[DONE]') break outer
+          try {
+            const json = JSON.parse(payloadLine)
+            if (json && json.error && json.error.message) throw new Error(`面壁报错：${json.error.message}`)
+            if (json && typeof json.audio === 'string' && json.audio) parts.push(Buffer.from(json.audio, 'base64'))
+          } catch (error) {
+            if (error instanceof Error && /^面壁报错/.test(error.message)) throw error
+            /* 半截 JSON / 心跳行，忽略 */
+          }
+        }
+      }
+      try {
+        await reader.cancel()
+      } catch {
+        /* 已结束 */
+      }
+    }
+    if (!parts.length) throw new Error('面壁没有返回音频分片')
+    const buffer = Buffer.concat(parts)
+    if (buffer.length === 0) throw new Error('面壁返回了空音频')
+    return { buffer, contentType: 'audio/wav' }
+  }
+
+  async function synthesize(text, instructions) {
+    const c = settings()
+    const isMb = c.vendor === 'modelbest'
+    const key = isMb ? await resolveMbKey() : await resolveKey()
+    if (!key) throw new Error(isMb ? '未配置面壁 API Key' : '未配置 Breeze API Key')
+    // 合成失败重试一次：短时间内连着两句话时偶尔会限流或超时，
     // 以前直接判失败、页面那一条就彻底没声了。
     let lastError = null
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'xi-api-key': key,
-            'content-type': 'application/json',
-            accept: 'audio/mpeg',
-          },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(90_000),
-        })
-        if (!response.ok) {
-          const detail = await response.text().catch(() => '')
-          const error = new Error(`Breeze ${response.status}：${detail.slice(0, 300)}`)
-          error.status = response.status
-          throw error
-        }
-        const buffer = Buffer.from(await response.arrayBuffer())
-        if (buffer.length === 0) throw new Error('Breeze 返回了空音频')
-        return { buffer, contentType: response.headers.get('content-type') || 'audio/mpeg' }
+        return isMb
+          ? await synthesizeModelBest(text, instructions, c, key)
+          : await synthesizeBreeze(text, instructions, c, key)
       } catch (error) {
         lastError = error
         const status = error && typeof error.status === 'number' ? error.status : 0
         // 明确的客户端错误（key 不对、参数不合法）重试也没用，直接放弃。
         if (status === 400 || status === 401 || status === 403 || status === 404) break
-        // 超时说明 Breeze 正在排队（连续多次合成后会明显变慢），再等一轮只会更久，直接放弃。
+        // 超时说明服务端正在排队，再等一轮只会更久，直接放弃。
         if (/abort|timeout/i.test(String(error && error.message ? error.message : error))) break
         log('warn', `合成第 ${attempt + 1} 次失败：${String(error && error.message ? error.message : error)}`)
         await new Promise((resolve) => setTimeout(resolve, 700))
@@ -339,8 +586,19 @@ export function apply(ctx, config) {
             if (turnKnown && spokenTurn === currentTurn) {
               return { ok: false, queued: false, reason: `第 ${currentTurn} 轮已经播报过了，每轮只播一次，本轮别再调用` }
             }
-            const key = await resolveKey()
-            if (!key) return { ok: false, queued: false, reason: '设置页里还没有填 Breeze API Key' }
+            // ⛔ 判断"配好了没"必须按当前厂家：原来写死 resolveKey()（Breeze），
+            //    切到面壁之后会被一直判成"没配"，语音永远发不出去。
+            const key = c.vendor === 'modelbest' ? await resolveMbKey() : await resolveKey()
+            if (!key) {
+              return {
+                ok: false,
+                queued: false,
+                reason: c.vendor === 'modelbest' ? '设置页里还没有填面壁 API Key' : '设置页里还没有填 Breeze API Key',
+              }
+            }
+            if (c.vendor === 'modelbest' && !(await refExists())) {
+              return { ok: false, queued: false, reason: '面壁要先上传参考音频（设置页 → 面壁 → 参考音色）' }
+            }
             const direction = typeof args?.instructions === 'string' ? args.instructions.trim() : ''
             const visibleChars = visibleLength(raw)
             const overLimit = Math.max(0, visibleChars - Math.max(1, Number(c.maxChars) || 20))
@@ -594,6 +852,155 @@ export function apply(ctx, config) {
     }
   }
 
+  // ------------------------------------------------------- 面壁积分与签到
+  //
+  // 接口是从控制台前端包里挖出来的（`VITE_API_BASE_URL` 默认 `/api`）：
+  //   GET  /api/billing/account         → data.balance / today_spend / month_spend
+  //   GET  /api/rewards                 → data.claimed_today / daily_checkin_points / reward_date
+  //   POST /api/rewards/daily-checkins  → 无 body；已领过返回 claimed:false（不是错误）
+  // 鉴权只认 `Authorization: Bearer <map_token>`（JWT）；API Key / 普通 Cookie 一律 10001。
+
+  let mbCreditsCache = { at: null, value: null, note: '' }
+  let mbCheckInState = { at: null, ok: null, note: '' }
+  let mbCheckInAttemptAt = 0
+
+  async function mbFetch(pathname, init = {}) {
+    const token = await resolveMbToken()
+    if (!token) throw new Error('还没有保存面壁登录 token')
+    const response = await fetch(`${MB_CONSOLE_BASE}${pathname}`, {
+      ...init,
+      headers: {
+        accept: 'application/json',
+        authorization: `Bearer ${token}`,
+        origin: MB_CONSOLE_BASE,
+        referer: `${MB_CONSOLE_BASE}/console/credits`,
+        ...(init.headers || {}),
+      },
+      signal: AbortSignal.timeout(20_000),
+    })
+    const text = await response.text()
+    let json = null
+    try {
+      json = JSON.parse(text)
+    } catch {
+      json = null
+    }
+    return { status: response.status, text, json }
+  }
+
+  const numOr = (v) => {
+    const n = typeof v === 'number' ? v : Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+
+  const mbDateKey = () => {
+    const d = new Date()
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+  }
+
+  /** 读面壁余额 + 今日签到状态；60 秒内复用缓存，force 才重新请求。 */
+  async function refreshMb(force = false) {
+    const now = Date.now()
+    if (!force && mbCreditsCache.value && mbCreditsCache.at && now - mbCreditsCache.at < 60_000) {
+      return mbCreditsCache.value
+    }
+    const token = await resolveMbToken()
+    if (!token) {
+      mbCreditsCache = { at: now, value: null, note: '还没有保存面壁登录 token' }
+      return null
+    }
+    try {
+      const [account, rewards] = await Promise.all([
+        mbFetch('/api/billing/account'),
+        mbFetch('/api/rewards'),
+      ])
+      const invalid =
+        account.status === 401 ||
+        account.status === 403 ||
+        (account.json && account.json.code === 10001)
+      if (invalid) {
+        mbCreditsCache = { at: now, value: null, note: '面壁登录 token 失效，需要重新复制 map_token' }
+        return null
+      }
+      const a = (account.json && account.json.data) || {}
+      const r = (rewards.json && rewards.json.data) || {}
+      const value = {
+        balance: typeof a.balance === 'string' ? a.balance : numOr(a.balance),
+        todaySpend: typeof a.today_spend === 'string' ? a.today_spend : null,
+        monthSpend: typeof a.month_spend === 'string' ? a.month_spend : null,
+        claimedToday: r.claimed_today === true,
+        checkinPoints: typeof r.daily_checkin_points === 'string' ? r.daily_checkin_points : null,
+        rewardDate: typeof r.reward_date === 'string' ? r.reward_date : '',
+        checkinEnabled: r.daily_checkin_enabled !== false,
+      }
+      mbCreditsCache = { at: now, value, note: '' }
+      return value
+    } catch (error) {
+      mbCreditsCache = { at: now, value: null, note: String(error && error.message ? error.message : error) }
+      return null
+    }
+  }
+
+  /**
+   * 面壁签到。
+   * ⛔ 已签过时 POST 仍返回 code:0 + `claimed:false`（不是错误），别当失败。
+   */
+  async function mbCheckIn(force = false) {
+    const c = settings()
+    if (!c.mbAutoCheckIn && !force) return { ok: true, skipped: '自动签到已关闭' }
+    const today = mbDateKey()
+    if (!force && c.mbLastCheckInDate === today) return { ok: true, skipped: '今天已经签过了', date: today }
+    const token = await resolveMbToken()
+    if (!token) return { ok: false, reason: '还没有保存面壁登录 token（签到要它，不是 API Key）' }
+    try {
+      const before = await refreshMb(true)
+      if (before && before.claimedToday) {
+        await writeConfig({ mbLastCheckInDate: today }).catch(() => {})
+        mbCheckInState = { at: Date.now(), ok: true, note: '今天已经领过了' }
+        return { ok: true, note: '今天已经领过了', date: today, balance: before.balance }
+      }
+      const claim = await mbFetch('/api/rewards/daily-checkins', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      })
+      const json = claim.json || {}
+      if (json.code === 10001) {
+        mbCheckInState = { at: Date.now(), ok: false, note: '面壁登录 token 失效' }
+        return { ok: false, reason: mbCheckInState.note }
+      }
+      const data = json.data || {}
+      const claimed = data.claimed === true
+      const ok = json.code === 0
+      const note = ok ? (claimed ? '签到成功' : '今天已经领过了') : String(json.message || `HTTP ${claim.status}`)
+      mbCheckInState = { at: Date.now(), ok, note }
+      if (ok) {
+        await writeConfig({ mbLastCheckInDate: today }).catch(() => {})
+        await refreshMb(true)
+      }
+      return { ok, note, date: today, claimed, balance: data.balance ?? null }
+    } catch (error) {
+      const message = String(error && error.message ? error.message : error)
+      mbCheckInState = { at: Date.now(), ok: false, note: message }
+      return { ok: false, reason: message }
+    }
+  }
+
+  /** 每分钟对表：到点、今天没签、15 分钟内没失败过，就签一次（休眠/改时间都能补上）。 */
+  const mbCheckInTick = () => {
+    try {
+      const c = settings()
+      if (!c.mbAutoCheckIn) return
+      if (c.mbLastCheckInDate === mbDateKey()) return
+      if (nowMinutes() < minutesOf(c.mbCheckInAt)) return
+      if (Date.now() - mbCheckInAttemptAt < CHECK_IN_RETRY_MS) return
+      mbCheckInAttemptAt = Date.now()
+      void mbCheckIn(false).catch(() => {})
+    } catch {
+      /* 下一分钟再看 */
+    }
+  }
+
   // --------------------------------------------------------------- routes
 
   const readJson = async (req) => {
@@ -650,6 +1057,22 @@ export function apply(ctx, config) {
     return { configured: Boolean(key), masked: maskKey(key), source }
   }
 
+  async function mbKeyStatus() {
+    const key = await resolveMbKey()
+    let source = key ? 'environment' : 'none'
+    const credentials = ctx.get('credentials')
+    if (credentials) {
+      try {
+        const info = await credentials.describe(MB_KEY_REF)
+        if (info && info.configured) source = 'stored'
+      } catch {
+        /* describe 不可用时只看解析结果 */
+      }
+    }
+    if (!key && source === 'environment') source = 'none'
+    return { configured: Boolean(key), masked: maskKey(key), source }
+  }
+
   if (ctx.webServer) {
     ctx.effect(() => {
       const disposers = []
@@ -692,6 +1115,85 @@ export function apply(ctx, config) {
               creditsNote: creditsCache.note,
               creditsAt: creditsCache.at,
             })
+          },
+        }),
+      )
+
+      // ---- 面壁：余额 + 签到（GET 读状态，POST 立即签一次） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/mb`,
+          handler: async (req, res) => {
+            const c = settings()
+            if (req.method === 'POST') {
+              const result = await mbCheckIn(true)
+              const credits = await refreshMb(true)
+              return sendJson(res, 200, {
+                ...result,
+                token: await tokenStatus(),
+                credits,
+                state: mbCheckInState,
+                note: mbCreditsCache.note,
+              })
+            }
+            const credits = await refreshMb(false)
+            sendJson(res, 200, {
+              token: await tokenStatus(),
+              balance: credits ? credits.balance : null,
+              todaySpend: credits ? credits.todaySpend : null,
+              monthSpend: credits ? credits.monthSpend : null,
+              claimedToday: credits ? credits.claimedToday : false,
+              checkinPoints: credits ? credits.checkinPoints : null,
+              rewardDate: credits ? credits.rewardDate : '',
+              autoCheckIn: c.mbAutoCheckIn,
+              checkInAt: c.mbCheckInAt,
+              lastCheckInDate: c.mbLastCheckInDate,
+              state: mbCheckInState,
+              note: mbCreditsCache.note,
+            })
+          },
+        }),
+      )
+
+      // ---- 面壁：参考音频（GET 回 wav 本体供试听，POST 上传 / 删除） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/ref`,
+          handler: async (req, res) => {
+            if (req.method === 'GET' || req.method === 'HEAD') {
+              try {
+                const buf = await fsp.readFile(refPath())
+                res.writeHead(200, {
+                  'content-type': 'audio/wav',
+                  'content-length': buf.length,
+                  'cache-control': 'no-store',
+                })
+                return res.end(buf)
+              } catch {
+                return sendJson(res, 404, { error: '还没有上传参考音频' })
+              }
+            }
+            if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 GET/POST' })
+            const body = await readJson(req)
+            try {
+              if (body && body.clear === true) {
+                await clearRef()
+                await writeConfig({ mbRefName: '', mbRefSec: 0 })
+                return sendJson(res, 200, { ok: true, mbRef: await refStatus() })
+              }
+              const bytes = await saveRef(body && body.wavBase64)
+              const name =
+                typeof body?.name === 'string' && body.name.trim()
+                  ? body.name.split(/[\\/]/).pop().slice(0, 80)
+                  : '参考音频'
+              const sec = Number.isFinite(Number(body?.sec)) ? Math.round(Number(body.sec) * 10) / 10 : 0
+              await writeConfig({ mbRefName: name, mbRefSec: sec })
+              return sendJson(res, 200, { ok: true, bytes, mbRef: await refStatus() })
+            } catch (error) {
+              return sendJson(res, 400, { error: String(error && error.message ? error.message : error) })
+            }
           },
         }),
       )
@@ -827,6 +1329,17 @@ export function apply(ctx, config) {
                 autoCheckIn: c.autoCheckIn,
                 checkInAt: c.checkInAt,
                 lastCheckInDate: c.lastCheckInDate,
+                vendor: c.vendor,
+                mbBase: c.mbBase,
+                mbModel: c.mbModel,
+                mbInstructions: c.mbInstructions,
+                mbAutoCheckIn: c.mbAutoCheckIn,
+                mbCheckInAt: c.mbCheckInAt,
+                mbLastCheckInDate: c.mbLastCheckInDate,
+                mbRef: await refStatus(),
+                mbKey: await mbKeyStatus(),
+                mbToken: await tokenStatus(),
+                mbKeyLink: MB_KEY_LINK,
                 siteCookie: { configured: Boolean(await siteCookie()) },
                 key: await keyStatus(),
                 voiceLink: VOICE_LINK,
@@ -867,9 +1380,26 @@ export function apply(ctx, config) {
               if (!CHECK_IN_AT_RE.test(at)) return sendJson(res, 400, { error: '签到时刻要写成 HH:mm（例如 08:01）' })
               patch.checkInAt = at
             }
+            // ---- 面壁那套 ----
+            if (body.vendor === 'breeze' || body.vendor === 'modelbest') patch.vendor = body.vendor
+            if (typeof body.mbBase === 'string' && body.mbBase.trim()) {
+              patch.mbBase = body.mbBase.trim().replace(/\/+$/, '')
+            }
+            if (typeof body.mbModel === 'string' && body.mbModel.trim()) patch.mbModel = body.mbModel.trim()
+            if (typeof body.mbInstructions === 'string') {
+              patch.mbInstructions = body.mbInstructions.trim().slice(0, 500)
+            }
+            if (typeof body.mbAutoCheckIn === 'boolean') patch.mbAutoCheckIn = body.mbAutoCheckIn
+            if (body.mbCheckInAt !== undefined) {
+              const at = String(body.mbCheckInAt).trim()
+              if (!CHECK_IN_AT_RE.test(at)) return sendJson(res, 400, { error: '面壁签到时刻要写成 HH:mm（例如 00:01）' })
+              patch.mbCheckInAt = at
+            }
             const credentials = ctx.get('credentials')
             const apiKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : ''
             const cookieInput = typeof body.siteCookie === 'string' ? body.siteCookie.trim() : ''
+            const mbApiKey = typeof body.mbApiKey === 'string' ? body.mbApiKey.trim() : ''
+            const mbToken = typeof body.mbToken === 'string' ? body.mbToken.trim() : ''
             if (body.clearSiteCookie === true) {
               if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用' })
               await credentials.unset(COOKIE_REF)
@@ -883,6 +1413,23 @@ export function apply(ctx, config) {
             } else if (apiKey) {
               if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用，无法保存 KEY' })
               await credentials.set(KEY_REF, apiKey)
+            }
+            // 面壁：API Key（合成用）与登录 token（积分/签到用）分开存
+            if (body.clearMbKey === true) {
+              if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用' })
+              await credentials.unset(MB_KEY_REF)
+            } else if (mbApiKey) {
+              if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用，无法保存面壁 Key' })
+              await credentials.set(MB_KEY_REF, mbApiKey)
+            }
+            if (body.clearMbToken === true) {
+              if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用' })
+              await credentials.unset(MB_TOKEN_REF)
+              mbCreditsCache = { at: null, value: null, note: '' }
+            } else if (mbToken) {
+              if (!credentials) return sendJson(res, 500, { error: '凭据服务不可用，无法保存面壁 token' })
+              await credentials.set(MB_TOKEN_REF, mbToken.replace(/^Bearer\s+/i, ''))
+              mbCreditsCache = { at: null, value: null, note: '' }
             }
             if (Object.keys(patch).length > 0) {
               try {
@@ -907,6 +1454,17 @@ export function apply(ctx, config) {
               autoCheckIn: next.autoCheckIn ?? c.autoCheckIn,
               checkInAt: next.checkInAt ?? c.checkInAt,
               lastCheckInDate: c.lastCheckInDate,
+              vendor: next.vendor ?? c.vendor,
+              mbBase: next.mbBase ?? c.mbBase,
+              mbModel: next.mbModel ?? c.mbModel,
+              mbInstructions: next.mbInstructions ?? c.mbInstructions,
+              mbAutoCheckIn: next.mbAutoCheckIn ?? c.mbAutoCheckIn,
+              mbCheckInAt: next.mbCheckInAt ?? c.mbCheckInAt,
+              mbLastCheckInDate: c.mbLastCheckInDate,
+              mbRef: await refStatus(),
+              mbKey: await mbKeyStatus(),
+              mbToken: await tokenStatus(),
+              mbKeyLink: MB_KEY_LINK,
               siteCookie: { configured: Boolean(await siteCookie()) },
               key: await keyStatus(),
               voiceLink: VOICE_LINK,
@@ -978,9 +1536,15 @@ export function apply(ctx, config) {
       // （打开 DKH 时已经过点就直接补签，没到点就安静等定时）。
       const checkInTimer = setInterval(checkInTick, 60_000)
       const bootCheckIn = setTimeout(checkInTick, 4_000)
+      // 面壁那家同样每分钟对表（它按北京时间 00:00 换天，Breeze 是 08:00，各算各的）。
+      // ⛔ 两家都签：谁配了凭证就签谁，跟"播报用哪家"无关。
+      const mbCheckInTimer = setInterval(mbCheckInTick, 60_000)
+      const mbBootCheckIn = setTimeout(mbCheckInTick, 6_000)
       return () => {
         clearTimeout(bootCheckIn)
         clearInterval(checkInTimer)
+        clearTimeout(mbBootCheckIn)
+        clearInterval(mbCheckInTimer)
         clearInterval(timer)
         for (const dispose of disposers) {
           try {
