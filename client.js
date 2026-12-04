@@ -385,8 +385,11 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // ⛔ 这两个值必须和宿主 index.js 完全一致（宿主只认 'breeze' | 'modelbest'）。
+    //    2026-12-04 这里曾写成 'mb'：宿主收到 'mb' 不认、patch 被忽略，于是界面切过去
+    //    又被 GET /config 的 'breeze' 拉回来 —— 表现就是「切换不过去面壁」。
     const VENDOR_BREEZE = 'breeze'
-    const VENDOR_MB = 'mb'
+    const VENDOR_MB = 'modelbest'
     const DEFAULT_VOICE_ID = 'voc_8yud7hz7c9q2'
     const DEFAULT_MODEL_ID = 'breeze-tts-2-multilingual'
     const DEFAULT_MB_MODEL = 'VoxCPM2'
