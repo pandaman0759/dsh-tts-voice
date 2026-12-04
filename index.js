@@ -1181,7 +1181,8 @@ export function apply(ctx, config) {
               if (body && body.clear === true) {
                 await clearRef()
                 await writeConfig({ mbRefName: '', mbRefSec: 0 })
-                return sendJson(res, 200, { ok: true, mbRef: await refStatus() })
+                // ⛔ 不能回 refStatus()：writeConfig 是**异步应用**的，这一刻配置还是旧值。
+                return sendJson(res, 200, { ok: true, mbRef: { configured: false, name: '', sec: 0, bytes: 0 } })
               }
               const bytes = await saveRef(body && body.wavBase64)
               const name =
@@ -1190,7 +1191,8 @@ export function apply(ctx, config) {
                   : '参考音频'
               const sec = Number.isFinite(Number(body?.sec)) ? Math.round(Number(body.sec) * 10) / 10 : 0
               await writeConfig({ mbRefName: name, mbRefSec: sec })
-              return sendJson(res, 200, { ok: true, bytes, mbRef: await refStatus() })
+              // ⛔ 同上：直接回本次写入的值（实测读回要等 ~400ms 才对，回读会给出空名字）。
+              return sendJson(res, 200, { ok: true, bytes, mbRef: { configured: true, name, sec, bytes } })
             } catch (error) {
               return sendJson(res, 400, { error: String(error && error.message ? error.message : error) })
             }
