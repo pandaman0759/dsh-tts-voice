@@ -622,21 +622,27 @@ export function apply(ctx, config) {
     + '设置页里的字数上限是给模型写总结的要求，不是播报的截断线——超了照样整句播，只在结果里提示超了几字，所以请自己压到上限以内再调用。'
     + '中文文本可以用方括号音频标签，如 [轻笑] [叹气] [停顿] [耳语]。'
 
-  ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-    const assembled = await next()
-    try {
-      const c = settings()
-      if (!c.enabled) return assembled
-      if (assembled && Array.isArray(assembled.sections)) {
-        assembled.sections.push({ name: 'dsh-tts-voice:rule', text: VOICE_RULE })
-      } else {
-        log('warn', 'system-prompt: sections 不是数组，语音规则没注入')
-      }
-    } catch (error) {
-      log('warn', `system-prompt 注入失败：${String(error && error.message ? error.message : error)}`)
-    }
-    return assembled
-  })
+  // 语音规则常驻系统提示：只写在工具描述里模型会漏（新窗口开场最容易漏）。
+  // 必须走官方 `systemPrompt.section()` 注册：order 与生命周期都由 harness 托管。
+  // 2026-12-13 事故：早先直接 `assembled.sections.push({ name, text })` 漏了 order，
+  // 新版 harness 要求 session 事件数据无损 JSON，`order: undefined` 会让每轮
+  // system/message 写入失败，界面轮轮报 `session event "system/message" carries
+  // non-JSON-serializable data`。
+  const sectionPrompt = ctx.get('systemPrompt')
+  if (sectionPrompt && typeof sectionPrompt.section === 'function') {
+    ctx.effect(
+      () => sectionPrompt.section({
+        name: 'dsh-tts-voice:rule',
+        order: 10250,
+        // 现读设置：关掉开关下一轮即撤掉这段，不必重挂。
+        text: () => (settings().enabled ? VOICE_RULE : ''),
+        interpolate: false,
+      }),
+      'dsh-tts-voice: rule section',
+    )
+  } else {
+    log('warn', 'systemPrompt 服务不可用：语音规则没注入')
+  }
 
   // 一轮只播一次。
   // voice_say 的 execute 只拿得到 args，看不到现在是第几轮，所以用 agent/pre-step 记下当前轮号：
