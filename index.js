@@ -46,6 +46,7 @@ import { CHIME_BASE64, CHIME_MIME } from './chime.js'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import net from 'node:net'
 import { spawn, execFile } from 'node:child_process'
 
 export const inject = ['tools', 'webServer']
@@ -456,7 +457,7 @@ export function apply(ctx, config) {
    *  ④ 无论成功/超时/取消，都把浏览器进程树 kill 掉并清理临时 profile。
    */
   const MB_LOGIN_TIMEOUT_MS = 5 * 60_000
-  const MB_LOGIN_POLL_MS = 2_000
+  const MB_LOGIN_POLL_MS = 1_000
 
   /** 当前登录会话（null = 没有在登录）。 */
   let mbLoginSession = null
@@ -491,6 +492,99 @@ export function apply(ctx, config) {
       }
     }
     return ''
+  }
+
+  function getFreePort() {
+    return new Promise((resolve) => {
+      const server = net.createServer()
+      server.unref()
+      server.on('error', () => resolve(0))
+      server.listen(0, '127.0.0.1', () => {
+        const port = server.address().port
+        server.close(() => resolve(port))
+      })
+    })
+  }
+
+  /**
+   * 通过 CDP（`--remote-debugging-port`）直接问页面 `localStorage`：
+   * 比等 Chromium 把 localStorage 落盘到 LevelDB（实测要好几秒）快得多，登录一完成就能读到。
+   */
+  async function readTokenViaDebugPort(port) {
+    if (!port || typeof WebSocket !== 'function') return ''
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+        signal: AbortSignal.timeout(2_000),
+      })
+      if (!response.ok) return ''
+      const targets = await response.json()
+      const target = Array.isArray(targets)
+        ? targets.find(
+            (item) =>
+              item &&
+              item.type === 'page' &&
+              typeof item.url === 'string' &&
+              item.url.includes('platform.modelbest.cn') &&
+              typeof item.webSocketDebuggerUrl === 'string',
+          )
+        : null
+      if (!target) return ''
+      return await new Promise((resolve) => {
+        let settled = false
+        let ws = null
+        const done = (value) => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          try {
+            if (ws) ws.close()
+          } catch {
+            /* ignore */
+          }
+          resolve(value || '')
+        }
+        const timer = setTimeout(() => done(''), 2_500)
+        try {
+          ws = new WebSocket(target.webSocketDebuggerUrl)
+        } catch {
+          return done('')
+        }
+        ws.onopen = () => {
+          try {
+            ws.send(
+              JSON.stringify({
+                id: 1,
+                method: 'Runtime.evaluate',
+                params: { expression: "localStorage.getItem('map_token')||''", returnByValue: true },
+              }),
+            )
+          } catch {
+            done('')
+          }
+        }
+        ws.onmessage = (event) => {
+          try {
+            const raw = event.data
+            let text = ''
+            if (typeof raw === 'string') text = raw
+            else if (raw instanceof ArrayBuffer) text = Buffer.from(raw).toString('utf8')
+            else if (ArrayBuffer.isView(raw)) text = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
+            else text = String(raw)
+            const msg = JSON.parse(text)
+            if (msg && msg.id === 1) {
+              const value = msg.result && msg.result.result && msg.result.result.value
+              done(typeof value === 'string' ? value : '')
+            }
+          } catch {
+            done('')
+          }
+        }
+        ws.onerror = () => done('')
+        ws.onclose = () => done('')
+      })
+    } catch {
+      return ''
+    }
   }
 
   async function killProcessTree(pid) {
@@ -542,6 +636,7 @@ export function apply(ctx, config) {
     } catch {
       /* 交给浏览器自己建 */
     }
+    const debugPort = await getFreePort()
     let child
     try {
       child = spawn(
@@ -551,6 +646,7 @@ export function apply(ctx, config) {
           '--no-first-run',
           '--no-default-browser-check',
           '--disable-features=msEdgeFirstRunExperience,msEdgeSidebarV2',
+          ...(debugPort ? [`--remote-debugging-port=${debugPort}`, '--remote-allow-origins=*'] : []),
           '--new-window',
           MB_KEY_LINK,
         ],
@@ -570,7 +666,7 @@ export function apply(ctx, config) {
       return { ...mbLoginState }
     }
     child.on('error', () => {})
-    const session = { child, profileDir, startedAt: Date.now(), timer: null }
+    const session = { child, profileDir, debugPort, startedAt: Date.now(), timer: null }
     mbLoginSession = session
     mbLoginState = {
       active: true,
@@ -587,18 +683,29 @@ export function apply(ctx, config) {
       }
       const leveldbDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb')
       try {
-        const found = await scanLevelDbTokens(leveldbDir)
+        const now = Date.now()
         const current = await resolveMbToken()
         const currentExp = jwtExp(current) || 0
-        const now = Date.now()
-        const pick = [...found.entries()]
-          .filter(([token, exp]) => exp > now && exp > currentExp && token !== current)
-          .sort((a, b) => b[1] - a[1])[0]
+        const pickFrom = (token) => {
+          if (!token || token === current) return null
+          const exp = jwtExp(token) || 0
+          return exp > now && exp > currentExp ? { token, exp } : null
+        }
+        // 先用 CDP 直接读页面里的 localStorage（最快，登录完 1 秒内就能发现）
+        let pick = pickFrom(await readTokenViaDebugPort(session.debugPort))
+        // CDP 没连上/没读到 → 兜底扫 LevelDB（Chromium 落盘有延迟）
+        if (!pick) {
+          const found = await scanLevelDbTokens(leveldbDir)
+          const best = [...found.entries()]
+            .filter(([token, exp]) => exp > now && exp > currentExp && token !== current)
+            .sort((a, b) => b[1] - a[1])[0]
+          if (best) pick = { token: best[0], exp: best[1] }
+        }
         if (pick) {
           const credentials = ctx.get('credentials')
           if (credentials) {
             try {
-              await credentials.set(MB_TOKEN_REF, pick[0])
+              await credentials.set(MB_TOKEN_REF, pick.token)
               mbCreditsCache = { at: null, value: null, note: '' }
               await stopMbLoginSession({ ok: true, note: '登录成功，浏览器已关闭' })
               return
