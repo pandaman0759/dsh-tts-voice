@@ -46,7 +46,7 @@ import { CHIME_BASE64, CHIME_MIME } from './chime.js'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
 
 export const inject = ['tools', 'webServer']
 
@@ -520,19 +520,45 @@ export function apply(ctx, config) {
       try {
         const child = spawn(exe, [url], { stdio: 'ignore' })
         child.on('error', () => {})
-        return { ok: true, name }
+        return { ok: true, name, child }
       } catch {
         /* 试下一个 */
       }
     }
-    return { ok: false, name: '' }
+    return { ok: false, name: '', child: null }
+  }
+
+  function killProcessTree(pid) {
+    return new Promise((resolve) => {
+      if (!pid) return resolve(false)
+      try {
+        if (process.platform === 'win32') {
+          // taskkill 可能因个别子进程不可杀返回非 0，但进程树已经关了
+          execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve(true))
+        } else {
+          try {
+            process.kill(pid, 'SIGTERM')
+          } catch {
+            /* 已退出 */
+          }
+          resolve(true)
+        }
+      } catch {
+        resolve(false)
+      }
+    })
   }
 
   /** 收尾：只停轮询、更新状态；用户自己的浏览器不动。 */
   function stopMbLoginSession({ ok, note }) {
     const session = mbLoginSession
     mbLoginSession = null
-    if (session && session.timer) clearInterval(session.timer)
+    if (session) {
+      if (session.timer) clearInterval(session.timer)
+      // 只关我们自己 spawn 出来的那个浏览器进程（之前就开着的浏览器不会受影响）
+      const child = session.child
+      if (child && child.exitCode === null && child.pid) void killProcessTree(child.pid)
+    }
     mbLoginState = { active: false, ok, note, at: new Date().toISOString() }
   }
 
@@ -566,7 +592,7 @@ export function apply(ctx, config) {
     }
     // ② 浏览器里没有有效登录 → 用 Edge / Chrome 正常 profile 打开面壁控制台
     const launch = await launchRegularBrowser(MB_KEY_LINK)
-    const session = { startedAt: Date.now(), timer: null }
+    const session = { startedAt: Date.now(), timer: null, child: launch.ok ? launch.child : null }
     mbLoginSession = session
     mbLoginState = {
       active: true,
