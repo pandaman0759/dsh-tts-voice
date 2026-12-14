@@ -438,6 +438,7 @@ window.__ModuleLoader__.load({
       const [mbLastCheckInDate, setMbLastCheckInDate] = React.useState('')
       const [mbInfo, setMbInfo] = React.useState(null)
       const [mbKeyLink, setMbKeyLink] = React.useState(MB_KEY_LINK)
+      const [mbSyncing, setMbSyncing] = React.useState(false)
       const [refBusy, setRefBusy] = React.useState(false)
       const [refPlaying, setRefPlaying] = React.useState(false)
       const [refNote, setRefNote] = React.useState('')
@@ -732,6 +733,53 @@ window.__ModuleLoader__.load({
           } else setError('剪贴板是空的')
         } catch (err) {
           setError(`读剪贴板失败：${errText(err)}（可以手动粘贴）`)
+        }
+      }
+
+      async function pasteMbToken() {
+        try {
+          const text = String((await navigator.clipboard.readText()) || '')
+            .trim()
+            .replace(/^Bearer\s+/i, '')
+          if (!text) {
+            setError('剪贴板是空的')
+            return
+          }
+          if (!/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(text)) {
+            setError('剪贴板里不是面壁登录 token（应该是一串 eyJ 开头的 JWT，不是 API Key）')
+            return
+          }
+          setMbTokenInput(text)
+          setStatus('已从剪贴板读入 token，记得点「保存」')
+        } catch (err) {
+          setError(`读剪贴板失败：${errText(err)}（可以手动粘贴）`)
+        }
+      }
+
+      async function syncMbToken() {
+        if (mbSyncing) return
+        setMbSyncing(true)
+        setError('')
+        setStatus('')
+        try {
+          const response = await fetch(`${PREFIX}/mb-token`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'sync' }),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          if (data.token) setMbTokenState(data.token)
+          if (data.updated) {
+            setStatus('已从浏览器读到新的面壁 token')
+            void refreshMb()
+          } else if (data.note) {
+            setError(data.note)
+          }
+        } catch (err) {
+          setError(`同步失败：${errText(err)}`)
+        } finally {
+          setMbSyncing(false)
         }
       }
 
@@ -1345,12 +1393,34 @@ window.__ModuleLoader__.load({
           h(
             'p',
             { style: css.hint },
-            '查余额和每日签到都靠它（只认登录态，API Key 查不了账）。有效期一般只有几天，剩余不到 12 小时这里会标黄，过期标红，重新登一次粘新的即可。',
+            '获取方法：① 用浏览器',
+            h('a', { href: mbKeyLink, target: '_blank', rel: 'noreferrer', style: css.link }, '登录面壁控制台'),
+            ' → ② 按 F12 打开 Console，输入 ',
+            h('code', null, "copy(localStorage.getItem('map_token'))"),
+            ' 回车（token 复制到剪贴板）→ ③ 回来点下面的「从剪贴板读取」或直接粘贴，然后点保存。',
+          ),
+          h(
+            'p',
+            { style: css.hint },
+            '查余额和每日签到都靠它（只认登录态，不是 API Key）。有效期 7 天：剩不到 12 小时会标黄、过期标红。在本机浏览器里重新登录过控制台的话，插件会自动把浏览器里的新 token 同步过来续上（也可以点「从浏览器读取」）。',
+          ),
+          h(
+            'div',
+            { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
+            h(
+              'button',
+              { type: 'button', style: css.button, disabled: busy, onClick: () => void pasteMbToken() },
+              '从剪贴板读取',
+            ),
+            h(
+              'button',
+              { type: 'button', style: css.button, disabled: busy || mbSyncing, onClick: () => void syncMbToken() },
+              mbSyncing ? '读取中…' : '从浏览器读取',
+            ),
             mbTokenState.configured
               ? h(
                   'span',
                   null,
-                  ' · ',
                   h(
                     'a',
                     {

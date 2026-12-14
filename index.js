@@ -288,6 +288,153 @@ export function apply(ctx, config) {
     }
   }
 
+  /* ------------------------------------------------------ 面壁：从浏览器自动续期 */
+
+  /**
+   * 面壁控制台的 `map_token` 是 JWT（签发 168 小时 = 7 天），服务端**没有刷新接口**
+   * （`/api/auth/refresh` 实测 404），重新登录又要过图形验证码（`/api/auth/config`
+   * 的 `captcha_enabled: true`）→ 插件没法静默重登。
+   * 但用户在浏览器里重新登录控制台后，新 token 会写进浏览器的 localStorage；
+   * 这里把本机 Chromium 系浏览器（含 WebView2 应用）的 Local Storage（LevelDB）
+   * 翻一遍找 `platform.modelbest.cn` 的 `map_token`，比当前更新的就自动换上。
+   */
+  const MB_BROWSER_SYNC_MIN_MS = 10 * 60_000
+
+  /** LevelDB 原始字节里找 `...modelbest...map_token...<JWT>` 的组合（值可能是 Latin-1 或 UTF-16LE）。 */
+  function extractMbTokensFromBuffer(buf) {
+    const found = []
+    const latin1 = buf.toString('latin1')
+    const variants = new Set([latin1, latin1.replace(/\u0000/g, ''), buf.toString('utf16le')])
+    for (const text of variants) {
+      const re = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+      let m
+      while ((m = re.exec(text))) {
+        const before = text.slice(Math.max(0, m.index - 600), m.index)
+        if (/map_token/.test(before) && /modelbest/.test(before)) found.push(m[0])
+      }
+    }
+    return found
+  }
+
+  /** 列出所有 Chromium 系 profile 的 `Local Storage\leveldb` 目录（含 WebView2 的 EBWebView）。 */
+  async function listLocalStorageLevelDbs() {
+    const dirs = []
+    const seen = new Set()
+    const walk = async (dir, depth) => {
+      if (depth > 3) return
+      let entries
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const full = path.join(dir, entry.name)
+        if (entry.name === 'Local Storage') {
+          if (!seen.has(full)) {
+            seen.add(full)
+            dirs.push(path.join(full, 'leveldb'))
+          }
+          continue
+        }
+        await walk(full, depth + 1)
+      }
+    }
+    for (const root of [process.env.LOCALAPPDATA, process.env.APPDATA]) {
+      if (root) await walk(root, 0)
+    }
+    return dirs
+  }
+
+  async function scanBrowserMbTokens() {
+    const dirs = await listLocalStorageLevelDbs()
+    const byToken = new Map()
+    for (const dir of dirs) {
+      let files
+      try {
+        files = await fsp.readdir(dir)
+      } catch {
+        continue
+      }
+      for (const file of files) {
+        if (!/\.(log|ldb)$/i.test(file)) continue
+        const full = path.join(dir, file)
+        let buf
+        try {
+          const stat = await fsp.stat(full)
+          if (!stat.isFile() || stat.size > 60 * 1024 * 1024) continue
+          buf = await fsp.readFile(full)
+        } catch {
+          continue // 浏览器开着时个别文件会被锁住，跳过就好
+        }
+        for (const token of extractMbTokensFromBuffer(buf)) {
+          const exp = jwtExp(token) || 0
+          if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
+        }
+      }
+    }
+    return [...byToken.entries()].map(([token, exp]) => ({ token, exp })).sort((a, b) => b.exp - a.exp)
+  }
+
+  let mbTokenSyncAt = 0
+  let mbTokenSyncState = { at: null, ok: null, note: '' }
+
+  /**
+   * 从浏览器 localStorage 里捞新的面壁登录 token：
+   * 只换「与当前不同、比当前更晚过期、且还没过期」的那一枚。
+   */
+  async function syncMbTokenFromBrowser({ force = false } = {}) {
+    const now = Date.now()
+    if (!force && now - mbTokenSyncAt < MB_BROWSER_SYNC_MIN_MS) {
+      return { ok: true, updated: false, throttled: true, note: '' }
+    }
+    mbTokenSyncAt = now
+    const current = await resolveMbToken()
+    const currentExp = jwtExp(current) || 0
+    let candidates = []
+    try {
+      candidates = await scanBrowserMbTokens()
+    } catch (error) {
+      const note = String(error && error.message ? error.message : error)
+      mbTokenSyncState = { at: new Date().toISOString(), ok: false, note }
+      return { ok: false, updated: false, note }
+    }
+    const best = candidates.find((item) => item.exp > now && item.exp > currentExp && item.token !== current)
+    if (!best) {
+      const note = candidates.length
+        ? '浏览器里的面壁 token 不比现在的新（要先在浏览器里重新登录控制台）'
+        : '本机浏览器里没找到面壁登录 token（先在浏览器登录过 platform.modelbest.cn 控制台才行）'
+      mbTokenSyncState = { at: new Date().toISOString(), ok: true, note }
+      return { ok: true, updated: false, note }
+    }
+    const credentials = ctx.get('credentials')
+    if (!credentials) return { ok: false, updated: false, note: '凭据服务不可用' }
+    try {
+      await credentials.set(MB_TOKEN_REF, best.token)
+    } catch (error) {
+      const note = String(error && error.message ? error.message : error)
+      mbTokenSyncState = { at: new Date().toISOString(), ok: false, note }
+      return { ok: false, updated: false, note }
+    }
+    mbCreditsCache = { at: null, value: null, note: '' }
+    const exp = new Date(best.exp)
+    const note = `已从浏览器同步新的面壁 token（到期 ${exp.getFullYear()}-${pad2(exp.getMonth() + 1)}-${pad2(exp.getDate())} ${pad2(exp.getHours())}:${pad2(exp.getMinutes())}）`
+    mbTokenSyncState = { at: new Date().toISOString(), ok: true, note }
+    return { ok: true, updated: true, note }
+  }
+
+  /** 每小时看一眼：token 没了 / 剩不到 24 小时才去翻浏览器（翻一次约 1~2 秒）。 */
+  async function mbTokenAutoSyncTick() {
+    try {
+      const status = await tokenStatus()
+      if (status.configured && Number.isFinite(status.hoursLeft) && status.hoursLeft > 24) return
+      await syncMbTokenFromBrowser({})
+    } catch {
+      /* 下一轮再看 */
+    }
+  }
+
   /* ------------------------------------------------------ 面壁：参考音频 */
 
   const refDir = () => path.join(process.env.DSH_DATA_DIR || path.join(os.homedir(), '.dsh', 'data'), REF_DIR_NAME)
@@ -925,7 +1072,10 @@ export function apply(ctx, config) {
         account.status === 403 ||
         (account.json && account.json.code === 10001)
       if (invalid) {
-        mbCreditsCache = { at: now, value: null, note: '面壁登录 token 失效，需要重新复制 map_token' }
+        // 失效了先试着从浏览器 localStorage 捞一枚更新的（用户在浏览器重登过控制台就能救回来）
+        const synced = await syncMbTokenFromBrowser({ force: true }).catch(() => null)
+        if (synced && synced.updated) return refreshMb(true)
+        mbCreditsCache = { at: now, value: null, note: '面壁登录 token 失效，需要重新登录控制台并重拿 map_token' }
         return null
       }
       const a = (account.json && account.json.data) || {}
@@ -1162,6 +1312,21 @@ export function apply(ctx, config) {
         }),
       )
 
+      // ---- 面壁：手动触发「从浏览器 localStorage 同步新 token」（设置页按钮用） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/mb-token`,
+          handler: async (req, res) => {
+            if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 POST' })
+            const body = await readJson(req)
+            if (!body || body.action !== 'sync') return sendJson(res, 400, { error: '未知动作' })
+            const result = await syncMbTokenFromBrowser({ force: true })
+            return sendJson(res, 200, { ...result, token: await tokenStatus() })
+          },
+        }),
+      )
+
       // ---- 面壁：参考音频（GET 回 wav 本体供试听，POST 上传 / 删除） ----
       disposers.push(
         ctx.webServer.register({
@@ -1347,6 +1512,7 @@ export function apply(ctx, config) {
                 mbRef: await refStatus(),
                 mbKey: await mbKeyStatus(),
                 mbToken: await tokenStatus(),
+                mbTokenSync: mbTokenSyncState,
                 mbKeyLink: MB_KEY_LINK,
                 siteCookie: { configured: Boolean(await siteCookie()) },
                 key: await keyStatus(),
@@ -1548,11 +1714,16 @@ export function apply(ctx, config) {
       // ⛔ 两家都签：谁配了凭证就签谁，跟"播报用哪家"无关。
       const mbCheckInTimer = setInterval(mbCheckInTick, 60_000)
       const mbBootCheckIn = setTimeout(mbCheckInTick, 6_000)
+      // 面壁登录 token 自动续期（能从浏览器里捞到更新的就换，捞不到就保持原样）
+      const mbTokenTimer = setInterval(() => void mbTokenAutoSyncTick(), 60 * 60_000)
+      const mbTokenBoot = setTimeout(() => void mbTokenAutoSyncTick(), 8_000)
       return () => {
         clearTimeout(bootCheckIn)
         clearInterval(checkInTimer)
         clearTimeout(mbBootCheckIn)
         clearInterval(mbCheckInTimer)
+        clearTimeout(mbTokenBoot)
+        clearInterval(mbTokenTimer)
         clearInterval(timer)
         for (const dispose of disposers) {
           try {
