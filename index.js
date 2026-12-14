@@ -482,7 +482,7 @@ export function apply(ctx, config) {
    * 设置页「点击登录」不再开全新临时 profile（那样没有登录态、每次都得重新登录）：
    *  ① 先扫本机浏览器（Edge / Chrome / 360 等 Chromium 系、WebView2）的 Local Storage：
    *     已经有有效的 `map_token` 就直接拿来用，连浏览器都不用开；
-   *  ② 没有 → 用系统默认浏览器打开面壁控制台（用你自己的登录态 / 记住的账号）；
+   *  ② 没有 → 用 Edge / Chrome 的正常 profile 打开面壁控制台（走用户自己的登录态，不碰 360）；
    *  ③ 每秒扫各浏览器 Local Storage 找新 token → 存进凭据库 → 结束（**不关**用户自己的浏览器）。
    * 服务端没有 refresh 接口，浏览器里 token 也过期时仍要在浏览器里重新登录一次。
    */
@@ -493,21 +493,39 @@ export function apply(ctx, config) {
   let mbLoginSession = null
   let mbLoginState = { active: false, ok: null, note: '', at: null }
 
-  function openUrlInDefaultBrowser(url) {
-    return new Promise((resolve) => {
+  /**
+   * 用 Edge / Chrome 的**正常 profile**（不带 --user-data-dir）打开 URL：
+   * 走用户自己的登录态、登录后 token 留在用户浏览器里，插件可以持续同步。
+   * 不碰系统默认浏览器（360se 的数据目录不在标准 Chromium 路径、扫不到）。
+   */
+  async function launchRegularBrowser(url) {
+    const local = process.env.LOCALAPPDATA || ''
+    const pf = process.env.ProgramFiles || ''
+    const pf86 = process.env['ProgramFiles(x86)'] || ''
+    const candidates = [
+      [process.env.MB_LOGIN_BROWSER, '浏览器'],
+      [path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(local, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+      [path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+      [path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+    ].filter(([exe]) => exe)
+    for (const [exe, name] of candidates) {
       try {
-        const child =
-          process.platform === 'win32'
-            ? spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', windowsHide: true })
-            : process.platform === 'darwin'
-              ? spawn('open', [url], { stdio: 'ignore' })
-              : spawn('xdg-open', [url], { stdio: 'ignore' })
-        child.on('error', () => resolve(false))
-        child.on('exit', (code) => resolve(code === 0))
+        await fsp.access(exe)
       } catch {
-        resolve(false)
+        continue
       }
-    })
+      try {
+        const child = spawn(exe, [url], { stdio: 'ignore' })
+        child.on('error', () => {})
+        return { ok: true, name }
+      } catch {
+        /* 试下一个 */
+      }
+    }
+    return { ok: false, name: '' }
   }
 
   /** 收尾：只停轮询、更新状态；用户自己的浏览器不动。 */
@@ -546,14 +564,16 @@ export function apply(ctx, config) {
     } catch {
       /* 扫不动就继续走打开浏览器 */
     }
-    // ② 浏览器里没有有效登录 → 用系统默认浏览器打开面壁控制台
-    const opened = await openUrlInDefaultBrowser(MB_KEY_LINK)
+    // ② 浏览器里没有有效登录 → 用 Edge / Chrome 正常 profile 打开面壁控制台
+    const launch = await launchRegularBrowser(MB_KEY_LINK)
     const session = { startedAt: Date.now(), timer: null }
     mbLoginSession = session
     mbLoginState = {
       active: true,
       ok: null,
-      note: opened ? '已在浏览器打开面壁，登录后会自动读取' : '无法打开浏览器（请手动打开面壁控制台登录）',
+      note: launch.ok
+        ? `已在 ${launch.name} 打开面壁控制台（用你浏览器里的登录态），登录后会自动读取`
+        : '没找到 Edge / Chrome，请手动在 Edge 或 Chrome 里登录面壁控制台',
       at: new Date().toISOString(),
     }
     const poll = async () => {
