@@ -46,6 +46,7 @@ import { CHIME_BASE64, CHIME_MIME } from './chime.js'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { spawn, execFile } from 'node:child_process'
 
 export const inject = ['tools', 'webServer']
 
@@ -347,31 +348,41 @@ export function apply(ctx, config) {
     return dirs
   }
 
+  /** 扫一个 Local Storage\leveldb 目录，返回 Map<token, exp>（浏览器开着时个别文件被锁就跳过）。 */
+  async function scanLevelDbTokens(dir) {
+    const byToken = new Map()
+    let files
+    try {
+      files = await fsp.readdir(dir)
+    } catch {
+      return byToken
+    }
+    for (const file of files) {
+      if (!/\.(log|ldb)$/i.test(file)) continue
+      const full = path.join(dir, file)
+      let buf
+      try {
+        const stat = await fsp.stat(full)
+        if (!stat.isFile() || stat.size > 60 * 1024 * 1024) continue
+        buf = await fsp.readFile(full)
+      } catch {
+        continue
+      }
+      for (const token of extractMbTokensFromBuffer(buf)) {
+        const exp = jwtExp(token) || 0
+        if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
+      }
+    }
+    return byToken
+  }
+
   async function scanBrowserMbTokens() {
     const dirs = await listLocalStorageLevelDbs()
     const byToken = new Map()
     for (const dir of dirs) {
-      let files
-      try {
-        files = await fsp.readdir(dir)
-      } catch {
-        continue
-      }
-      for (const file of files) {
-        if (!/\.(log|ldb)$/i.test(file)) continue
-        const full = path.join(dir, file)
-        let buf
-        try {
-          const stat = await fsp.stat(full)
-          if (!stat.isFile() || stat.size > 60 * 1024 * 1024) continue
-          buf = await fsp.readFile(full)
-        } catch {
-          continue // 浏览器开着时个别文件会被锁住，跳过就好
-        }
-        for (const token of extractMbTokensFromBuffer(buf)) {
-          const exp = jwtExp(token) || 0
-          if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
-        }
+      const found = await scanLevelDbTokens(dir)
+      for (const [token, exp] of found) {
+        if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
       }
     }
     return [...byToken.entries()].map(([token, exp]) => ({ token, exp })).sort((a, b) => b.exp - a.exp)
@@ -433,6 +444,180 @@ export function apply(ctx, config) {
     } catch {
       /* 下一轮再看 */
     }
+  }
+
+  /* ------------------------------------------------------ 面壁：点击登录（受控浏览器窗口） */
+
+  /**
+   * 设置页「点击登录」：
+   *  ① 用 Edge / Chrome 的**独立临时 profile** 打开面壁控制台登录页（不碰用户浏览器）；
+   *  ② 每 2 秒扫这个临时 profile 的 Local Storage（LevelDB）找 `map_token`；
+   *  ③ 读到比当前更新的有效 token → 存进凭据库；
+   *  ④ 无论成功/超时/取消，都把浏览器进程树 kill 掉并清理临时 profile。
+   */
+  const MB_LOGIN_TIMEOUT_MS = 5 * 60_000
+  const MB_LOGIN_POLL_MS = 2_000
+
+  /** 当前登录会话（null = 没有在登录）。 */
+  let mbLoginSession = null
+  let mbLoginState = { active: false, ok: null, note: '', at: null }
+
+  function runFile(file, args) {
+    return new Promise((resolve) => {
+      try {
+        execFile(file, args, { windowsHide: true }, (error) => resolve(!error))
+      } catch {
+        resolve(false)
+      }
+    })
+  }
+
+  async function findLoginBrowser() {
+    const candidates = [
+      process.env.MB_LOGIN_BROWSER,
+      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(process.env['ProgramFiles(x86)'] || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    ].filter((p) => typeof p === 'string' && p.trim())
+    for (const candidate of candidates) {
+      try {
+        await fsp.access(candidate)
+        return candidate
+      } catch {
+        /* 试下一个 */
+      }
+    }
+    return ''
+  }
+
+  async function killProcessTree(pid) {
+    if (!pid) return
+    if (process.platform === 'win32') {
+      // taskkill 会因为某个不可杀的子进程返回非 0，但进程树本身已经关掉了
+      await runFile('taskkill', ['/pid', String(pid), '/T', '/F'])
+      return
+    }
+    try {
+      process.kill(pid, 'SIGTERM')
+    } catch {
+      /* 已经退出 */
+    }
+  }
+
+  /** 收尾：停轮询 → kill 浏览器树 → 删临时 profile（延迟一点，等进程放开文件）。 */
+  async function stopMbLoginSession({ ok, note }) {
+    const session = mbLoginSession
+    mbLoginSession = null
+    if (session) {
+      if (session.timer) clearInterval(session.timer)
+      await killProcessTree(session.child && session.child.pid)
+      const dir = session.profileDir
+      setTimeout(() => {
+        void fsp.rm(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 }).catch(() => {})
+      }, 1_500)
+    }
+    mbLoginState = { active: false, ok, note, at: new Date().toISOString() }
+  }
+
+  async function startMbLogin() {
+    if (mbLoginSession) {
+      return { ...mbLoginState, active: true, ok: null, note: mbLoginState.note || '浏览器已打开，请登录' }
+    }
+    const exe = await findLoginBrowser()
+    if (!exe) {
+      mbLoginState = {
+        active: false,
+        ok: false,
+        note: '没找到 Edge / Chrome，无法打开登录页',
+        at: new Date().toISOString(),
+      }
+      return { ...mbLoginState }
+    }
+    const profileDir = path.join(os.tmpdir(), `dsh-tts-voice-mb-login-${Date.now()}`)
+    try {
+      await fsp.mkdir(profileDir, { recursive: true })
+    } catch {
+      /* 交给浏览器自己建 */
+    }
+    let child
+    try {
+      child = spawn(
+        exe,
+        [
+          `--user-data-dir=${profileDir}`,
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-features=msEdgeFirstRunExperience,msEdgeSidebarV2',
+          '--new-window',
+          MB_KEY_LINK,
+        ],
+        { stdio: 'ignore', windowsHide: false },
+      )
+    } catch (error) {
+      mbLoginState = {
+        active: false,
+        ok: false,
+        note: `打开浏览器失败：${String(error && error.message ? error.message : error)}`,
+        at: new Date().toISOString(),
+      }
+      return { ...mbLoginState }
+    }
+    if (!child || !child.pid) {
+      mbLoginState = { active: false, ok: false, note: '浏览器启动失败', at: new Date().toISOString() }
+      return { ...mbLoginState }
+    }
+    child.on('error', () => {})
+    const session = { child, profileDir, startedAt: Date.now(), timer: null }
+    mbLoginSession = session
+    mbLoginState = {
+      active: true,
+      ok: null,
+      note: '浏览器已打开，请登录面壁控制台',
+      at: new Date().toISOString(),
+    }
+
+    const poll = async () => {
+      if (mbLoginSession !== session) return
+      if (Date.now() - session.startedAt > MB_LOGIN_TIMEOUT_MS) {
+        await stopMbLoginSession({ ok: false, note: '5 分钟内没登录完成，浏览器已关闭' })
+        return
+      }
+      const leveldbDir = path.join(profileDir, 'Default', 'Local Storage', 'leveldb')
+      try {
+        const found = await scanLevelDbTokens(leveldbDir)
+        const current = await resolveMbToken()
+        const currentExp = jwtExp(current) || 0
+        const now = Date.now()
+        const pick = [...found.entries()]
+          .filter(([token, exp]) => exp > now && exp > currentExp && token !== current)
+          .sort((a, b) => b[1] - a[1])[0]
+        if (pick) {
+          const credentials = ctx.get('credentials')
+          if (credentials) {
+            try {
+              await credentials.set(MB_TOKEN_REF, pick[0])
+              mbCreditsCache = { at: null, value: null, note: '' }
+              await stopMbLoginSession({ ok: true, note: '登录成功，浏览器已关闭' })
+              return
+            } catch {
+              /* 存凭据失败，下一轮再试 */
+            }
+          }
+        }
+      } catch {
+        /* 文件被锁等情况下一轮再试 */
+      }
+      // 用户把窗口关掉了、没登录 → 别让状态挂到 5 分钟
+      const exited = child.exitCode !== null && child.exitCode !== undefined
+      if (exited) {
+        await stopMbLoginSession({ ok: false, note: '浏览器已关闭，没有读到登录' })
+      }
+    }
+    session.timer = setInterval(() => void poll().catch(() => {}), MB_LOGIN_POLL_MS)
+    return { ...mbLoginState, active: true }
   }
 
   /* ------------------------------------------------------ 面壁：参考音频 */
@@ -1327,6 +1512,32 @@ export function apply(ctx, config) {
         }),
       )
 
+      // ---- 面壁：点击登录（打开受控浏览器 → 轮询读 token → 存 → 关浏览器） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/mb-login`,
+          handler: async (req, res) => {
+            if (req.method === 'GET' || req.method === 'HEAD') {
+              return sendJson(res, 200, {
+                ...mbLoginState,
+                active: Boolean(mbLoginSession),
+                token: await tokenStatus(),
+              })
+            }
+            if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 GET/POST' })
+            const body = await readJson(req)
+            if (body && body.action === 'cancel') {
+              await stopMbLoginSession({ ok: false, note: '已取消登录' })
+              return sendJson(res, 200, { ...mbLoginState, token: await tokenStatus() })
+            }
+            if (!body || body.action !== 'start') return sendJson(res, 400, { error: '未知动作' })
+            const result = await startMbLogin()
+            return sendJson(res, 200, { ...result, token: await tokenStatus() })
+          },
+        }),
+      )
+
       // ---- 面壁：参考音频（GET 回 wav 本体供试听，POST 上传 / 删除） ----
       disposers.push(
         ctx.webServer.register({
@@ -1718,6 +1929,7 @@ export function apply(ctx, config) {
       const mbTokenTimer = setInterval(() => void mbTokenAutoSyncTick(), 60 * 60_000)
       const mbTokenBoot = setTimeout(() => void mbTokenAutoSyncTick(), 8_000)
       return () => {
+        if (mbLoginSession) void stopMbLoginSession({ ok: false, note: '插件已重载，浏览器已关闭' })
         clearTimeout(bootCheckIn)
         clearInterval(checkInTimer)
         clearTimeout(mbBootCheckIn)

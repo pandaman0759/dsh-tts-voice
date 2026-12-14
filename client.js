@@ -427,8 +427,8 @@ window.__ModuleLoader__.load({
       // 面壁
       const [mbKeyInput, setMbKeyInput] = React.useState('')
       const [mbKeyState, setMbKeyState] = React.useState({ configured: false, masked: '', source: 'none' })
-      const [mbTokenInput, setMbTokenInput] = React.useState('')
       const [mbTokenState, setMbTokenState] = React.useState({ configured: false })
+      const [mbLoginPending, setMbLoginPending] = React.useState(false)
       const [mbModel, setMbModel] = React.useState(DEFAULT_MB_MODEL)
       const [mbInstructions, setMbInstructions] = React.useState(DEFAULT_TONE)
       const [mbBase, setMbBase] = React.useState(DEFAULT_MB_BASE)
@@ -438,7 +438,6 @@ window.__ModuleLoader__.load({
       const [mbLastCheckInDate, setMbLastCheckInDate] = React.useState('')
       const [mbInfo, setMbInfo] = React.useState(null)
       const [mbKeyLink, setMbKeyLink] = React.useState(MB_KEY_LINK)
-      const [mbSyncing, setMbSyncing] = React.useState(false)
       const [refBusy, setRefBusy] = React.useState(false)
       const [refPlaying, setRefPlaying] = React.useState(false)
       const [refNote, setRefNote] = React.useState('')
@@ -451,6 +450,7 @@ window.__ModuleLoader__.load({
       const [checking, setChecking] = React.useState(false)
       const [mbChecking, setMbChecking] = React.useState(false)
       const fileRef = React.useRef(null)
+      const mbSyncingRef = React.useRef(false)
 
       const applyState = React.useCallback((data) => {
         if (!data) return
@@ -538,6 +538,71 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      // 面壁登录：点「点击登录」让 host 打开一个受控浏览器窗口（独立临时 profile），
+      // host 轮询该 profile 的 localStorage 读到 map_token 就存库并自动关掉浏览器；
+      // 页面这边只轮询 /mb-login 拿状态。
+      const startMbLogin = React.useCallback(async () => {
+        if (mbSyncingRef.current) return
+        mbSyncingRef.current = true
+        setError('')
+        setStatus('正在打开浏览器…')
+        setMbLoginPending(true)
+        try {
+          const response = await fetch(`${PREFIX}/mb-login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'start' }),
+          })
+          const data = await response.json().catch(() => ({}))
+          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
+          if (data.token) setMbTokenState(data.token)
+          if (data.ok === false) {
+            setError(data.note || '打开登录失败')
+            setMbLoginPending(false)
+            return
+          }
+          setStatus('请在弹出的浏览器窗口里登录面壁控制台，登录成功后会自动关闭')
+        } catch (err) {
+          setError(`打开登录失败：${errText(err)}`)
+          setMbLoginPending(false)
+        } finally {
+          mbSyncingRef.current = false
+        }
+      }, [])
+
+      React.useEffect(() => {
+        if (!mbLoginPending) return
+        let alive = true
+        const check = async () => {
+          try {
+            const response = await fetch(`${PREFIX}/mb-login`, { headers: { accept: 'application/json' } })
+            const data = await response.json().catch(() => ({}))
+            if (!alive || !response.ok) return
+            if (data.token) setMbTokenState(data.token)
+            if (data.ok === true) {
+              setStatus(data.note || '登录成功，浏览器已关闭')
+              setError('')
+              setMbLoginPending(false)
+              void refreshMb()
+              return
+            }
+            if (!data.active && data.ok === false) {
+              setMbLoginPending(false)
+              if (data.note) setError(data.note)
+            }
+          } catch {
+            /* 下一轮再试 */
+          }
+        }
+        const first = setTimeout(check, 1_500)
+        const timer = setInterval(check, 2_000)
+        return () => {
+          alive = false
+          clearTimeout(first)
+          clearInterval(timer)
+        }
+      }, [mbLoginPending, refreshMb])
+
       React.useEffect(() => {
         let alive = true
         fetch(`${PREFIX}/config`, { headers: { accept: 'application/json' } })
@@ -592,17 +657,12 @@ window.__ModuleLoader__.load({
           if (keyInput.trim()) body.apiKey = keyInput.trim()
           if (siteCookieInput.trim()) body.siteCookie = siteCookieInput.trim()
           const wantsMbKey = Boolean(mbKeyInput.trim())
-          const wantsMbToken = Boolean(mbTokenInput.trim())
           if (wantsMbKey) body.mbApiKey = mbKeyInput.trim()
-          if (wantsMbToken) body.mbToken = mbTokenInput.trim()
           await postConfig(body)
           setKeyInput('')
           setSiteCookieInput('')
           setMbKeyInput('')
-          setMbTokenInput('')
           setStatus('已保存')
-          // 新粘的登录 token 要落库之后才能查到余额
-          if (wantsMbToken) void refreshMb()
         } catch (err) {
           setError(`保存失败：${errText(err)}`)
         } finally {
@@ -736,53 +796,6 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function pasteMbToken() {
-        try {
-          const text = String((await navigator.clipboard.readText()) || '')
-            .trim()
-            .replace(/^Bearer\s+/i, '')
-          if (!text) {
-            setError('剪贴板是空的')
-            return
-          }
-          if (!/^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(text)) {
-            setError('剪贴板里不是面壁登录 token（应该是一串 eyJ 开头的 JWT，不是 API Key）')
-            return
-          }
-          setMbTokenInput(text)
-          setStatus('已从剪贴板读入 token，记得点「保存」')
-        } catch (err) {
-          setError(`读剪贴板失败：${errText(err)}（可以手动粘贴）`)
-        }
-      }
-
-      async function syncMbToken() {
-        if (mbSyncing) return
-        setMbSyncing(true)
-        setError('')
-        setStatus('')
-        try {
-          const response = await fetch(`${PREFIX}/mb-token`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ action: 'sync' }),
-          })
-          const data = await response.json().catch(() => ({}))
-          if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          if (data.token) setMbTokenState(data.token)
-          if (data.updated) {
-            setStatus('已从浏览器读到新的面壁 token')
-            void refreshMb()
-          } else if (data.note) {
-            setError(data.note)
-          }
-        } catch (err) {
-          setError(`同步失败：${errText(err)}`)
-        } finally {
-          setMbSyncing(false)
-        }
-      }
-
       async function onPickFile(event) {
         const target = event && event.target
         const file = target && target.files ? target.files[0] : null
@@ -896,17 +909,17 @@ window.__ModuleLoader__.load({
         )
 
       const tokenBadge = () => {
-        if (!mbTokenState || !mbTokenState.configured) return h('span', { style: css.pill }, '未填写')
+        if (!mbTokenState || !mbTokenState.configured) return h('span', { style: css.pill }, '未登录')
         const raw = mbTokenState.hoursLeft
         const hours = raw == null ? NaN : Number(raw)
         if (!Number.isFinite(hours)) {
-          return h('span', { style: css.pill }, mbTokenState.expiresAt ? `到 ${mbTokenState.expiresAt}` : '已保存')
+          return h('span', { style: css.pill }, mbTokenState.expiresAt ? `到 ${mbTokenState.expiresAt}` : '已登录')
         }
         if (hours <= 0) {
           return h(
             'span',
             { style: { ...css.pill, color: '#d9534f', background: 'rgba(217,83,79,0.14)' } },
-            '已过期，重新登一次',
+            '已过期，重新登录',
           )
         }
         return h(
@@ -1380,42 +1393,19 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: css.col },
-          h('div', { style: css.row }, h('div', { style: css.title }, '登录 token'), tokenBadge()),
-          h('input', {
-            type: 'password',
-            style: css.input,
-            value: mbTokenInput,
-            onChange: (event) => setMbTokenInput(event.target.value),
-            placeholder: mbTokenState.configured ? '已保存（留空则不改）' : '粘贴面壁控制台的登录 token',
-            spellCheck: false,
-            autoComplete: 'off',
-          }),
-          h(
-            'p',
-            { style: css.hint },
-            '获取方法：① 用浏览器',
-            h('a', { href: mbKeyLink, target: '_blank', rel: 'noreferrer', style: css.link }, '登录面壁控制台'),
-            ' → ② 按 F12 打开 Console，输入 ',
-            h('code', null, "copy(localStorage.getItem('map_token'))"),
-            ' 回车（token 复制到剪贴板）→ ③ 回来点下面的「从剪贴板读取」或直接粘贴，然后点保存。',
-          ),
-          h(
-            'p',
-            { style: css.hint },
-            '查余额和每日签到都靠它（只认登录态，不是 API Key）。有效期 7 天：剩不到 12 小时会标黄、过期标红。在本机浏览器里重新登录过控制台的话，插件会自动把浏览器里的新 token 同步过来续上（也可以点「从浏览器读取」）。',
-          ),
+          h('div', { style: css.row }, h('div', { style: css.title }, '登录'), tokenBadge()),
           h(
             'div',
             { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', flexWrap: 'wrap' } },
             h(
               'button',
-              { type: 'button', style: css.button, disabled: busy, onClick: () => void pasteMbToken() },
-              '从剪贴板读取',
-            ),
-            h(
-              'button',
-              { type: 'button', style: css.button, disabled: busy || mbSyncing, onClick: () => void syncMbToken() },
-              mbSyncing ? '读取中…' : '从浏览器读取',
+              {
+                type: 'button',
+                style: css.button,
+                disabled: busy || mbLoginPending,
+                onClick: () => void startMbLogin(),
+              },
+              mbLoginPending ? '等待浏览器登录…' : '点击登录',
             ),
             mbTokenState.configured
               ? h(
@@ -1428,10 +1418,10 @@ window.__ModuleLoader__.load({
                       style: css.link,
                       onClick: (event) => {
                         event.preventDefault()
-                        if (!busy) void runPatch({ clearMbToken: true }, '面壁 token 已清除', '操作失败')
+                        if (!busy) void runPatch({ clearMbToken: true }, '面壁登录已退出', '操作失败')
                       },
                     },
-                    '清除已保存的 token',
+                    '退出登录',
                   ),
                 )
               : null,

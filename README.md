@@ -53,7 +53,7 @@ git clone https://github.com/pandaman0759/dsh-tts-voice
 | 面壁 API Key | 合成用。到 [控制台](https://platform.modelbest.cn/console/login?ref=E63D6923) 建 Key，存凭据库 |
 | 面壁 模型 / 端点 | 默认 `VoxCPM2` / `https://api.modelbest.cn` |
 | 面壁 参考音色 | 上传一段录音（自动截前 30 秒 → 转 24k 单声道 16bit wav），面壁按它克隆。存 `<数据目录>/dsh-tts-voice/modelbest-ref.wav` |
-| 面壁 登录 token | 积分与签到用。控制台 F12 → Console → `copy(localStorage.getItem('map_token'))`，点设置页「从剪贴板读取」或直接粘贴（不是 API Key，也不是普通 Cookie）。设置页输入框下面也写了这三步 |
+| 面壁 登录 | 积分与签到用。设置页点「点击登录」：插件用 Edge/Chrome 独立临时 profile 打开面壁控制台登录页，登录成功后自动读取 `map_token` 存凭据库并关闭浏览器窗口 |
 | 允许音频标签 | 关掉后模型只会写纯文本 |
 | API KEY | 存凭据库，不落配置 |
 
@@ -78,15 +78,17 @@ Breeze 站点每天可以领积分，这个插件可以顺手自动领：
 
 - 控制台接口（`platform.modelbest.cn/api/...`）只认**登录态 JWT**：`Authorization: Bearer <map_token>`。
   普通 Cookie（`_frid` / `HWWAFSESID` 这类）和 API Key 都不行，实测一律返回 `10001 登录令牌缺失或无效`；
-- 获取：控制台按 F12 → Console → `copy(localStorage.getItem('map_token'))`，粘到设置页「登录 token」
-  （也可以点「从剪贴板读取」一键读入）；设置页输入框下方写了完整三步；
+- **点击登录**：设置页点「点击登录」→ 插件用 Edge / Chrome 的**独立临时 profile** 打开面壁控制台登录页
+  → 用户在窗口里登录 → 插件每 2 秒扫该临时 profile 的 `Local Storage`（LevelDB）→ 读到 `map_token`
+  自动存进凭据库 → `taskkill` 关闭浏览器进程树并清掉临时 profile（5 分钟没登录也会自动关）；
+  设置页不再有 token 输入框 / 手填步骤；
 - 有效期 **7 天**（JWT `exp - iat = 168 小时`），设置页会显示「剩 N 小时」，快过期/已过期标黄标红；
 - **自动续期（从本机浏览器同步）**：服务端**没有 refresh 接口**（`/api/auth/refresh` 404），
   重新登录还要过图形验证码（`/api/auth/config` 的 `captcha_enabled: true`），所以没法静默重登。
-  能自动的是：插件每次检查 token（每小时一次 + 启动时 + 余额读到失效时 + 点「从浏览器读取」）
+  能自动的是：插件每次检查 token（每小时一次 + 启动时 + 余额读到失效时）
   会翻本机 Chromium 系浏览器 / WebView2 的 `Local Storage`（LevelDB）找 `platform.modelbest.cn` 的
   `map_token`，找到比当前更晚过期的新 token 就自动换进凭据库 —— 只要在本机浏览器里重新登录过控制台
-  就不用再手动复制。浏览器里也没有新 token 时会提示，仍需按上面步骤重新登一次粘新的；
+  就会自动换新；浏览器里没有新 token 时，点「点击登录」走一遍受控登录即可；
 - 换天时刻是**北京时间 00:00**（Breeze 是 08:00），所以默认 `00:01` 补签，两家的判定各算各的；
 - 用到的三个接口：`GET /api/billing/account`（`data.balance` / `today_spend` / `month_spend`）、
   `GET /api/rewards`（`claimed_today` / `daily_checkin_points`）、
