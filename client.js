@@ -561,7 +561,13 @@ window.__ModuleLoader__.load({
             setMbLoginPending(false)
             return
           }
-          setStatus('请在弹出的浏览器窗口里登录面壁控制台，登录成功后会自动关闭')
+          if (data.ok === true) {
+            setStatus(data.note || '已读取浏览器登录')
+            setMbLoginPending(false)
+            void refreshMb()
+            return
+          }
+          setStatus('已在浏览器打开面壁控制台，登录后会自动读取（不会关掉你的浏览器）')
         } catch (err) {
           setError(`打开登录失败：${errText(err)}`)
           setMbLoginPending(false)
