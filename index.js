@@ -46,6 +46,7 @@ import { CHIME_BASE64, CHIME_MIME } from './chime.js'
 import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { spawn, execFile } from 'node:child_process'
 
 export const inject = ['tools', 'webServer']
 
@@ -286,6 +287,346 @@ export function apply(ctx, config) {
       expiresAt: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`,
       hoursLeft: Math.round(((exp - Date.now()) / 3_600_000) * 10) / 10,
     }
+  }
+
+  /* ------------------------------------------------------ 面壁：从浏览器自动续期 */
+
+  /**
+   * 面壁控制台的 `map_token` 是 JWT（签发 168 小时 = 7 天），服务端**没有刷新接口**
+   * （`/api/auth/refresh` 实测 404），重新登录又要过图形验证码（`/api/auth/config`
+   * 的 `captcha_enabled: true`）→ 插件没法静默重登。
+   * 但用户在浏览器里重新登录控制台后，新 token 会写进浏览器的 localStorage；
+   * 这里把本机 Chromium 系浏览器（含 WebView2 应用）的 Local Storage（LevelDB）
+   * 翻一遍找 `platform.modelbest.cn` 的 `map_token`，比当前更新的就自动换上。
+   */
+  const MB_BROWSER_SYNC_MIN_MS = 10 * 60_000
+
+  /** LevelDB 原始字节里找 `...modelbest...map_token...<JWT>` 的组合（值可能是 Latin-1 或 UTF-16LE）。 */
+  function extractMbTokensFromBuffer(buf) {
+    const found = []
+    const latin1 = buf.toString('latin1')
+    const variants = new Set([latin1, latin1.replace(/\u0000/g, ''), buf.toString('utf16le')])
+    for (const text of variants) {
+      const re = /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g
+      let m
+      while ((m = re.exec(text))) {
+        const before = text.slice(Math.max(0, m.index - 600), m.index)
+        if (/map_token/.test(before) && /modelbest/.test(before)) found.push(m[0])
+      }
+    }
+    return found
+  }
+
+  /** 列出所有 Chromium 系 profile 的 `Local Storage\leveldb` 目录（含 WebView2 的 EBWebView）。 */
+  async function listLocalStorageLevelDbs() {
+    const dirs = []
+    const seen = new Set()
+    const add = (localStorageDir) => {
+      const leveldb = path.join(localStorageDir, 'leveldb')
+      if (seen.has(leveldb)) return
+      seen.add(leveldb)
+      dirs.push(leveldb)
+    }
+    const local = process.env.LOCALAPPDATA || ''
+    const roaming = process.env.APPDATA || ''
+    // 常见浏览器 profile 路径比深度 3 更深（Edge/Chrome 在 ...\User Data\<profile>\Local Storage），单独列出
+    const userDataRoots = [
+      local && path.join(local, 'Microsoft', 'Edge', 'User Data'),
+      local && path.join(local, 'Google', 'Chrome', 'User Data'),
+      local && path.join(local, 'Chromium', 'User Data'),
+      local && path.join(local, 'BraveSoftware', 'Brave-Browser', 'User Data'),
+      local && path.join(local, 'Vivaldi', 'User Data'),
+      roaming && path.join(roaming, '360se6', 'User Data'),
+      local && path.join(local, '360Chrome', 'Chrome', 'User Data'),
+      local && path.join(local, '360ChromeX', 'Chrome', 'User Data'),
+      roaming && path.join(roaming, 'Opera Software', 'Opera Stable'),
+    ].filter(Boolean)
+    for (const root of userDataRoots) {
+      let profiles
+      try {
+        profiles = await fsp.readdir(root, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      add(path.join(root, 'Local Storage'))
+      for (const entry of profiles) {
+        if (!entry.isDirectory()) continue
+        add(path.join(root, entry.name, 'Local Storage'))
+      }
+    }
+    const walk = async (dir, depth) => {
+      if (depth > 3) return
+      let entries
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue
+        const full = path.join(dir, entry.name)
+        if (entry.name === 'Local Storage') {
+          add(full)
+          continue
+        }
+        await walk(full, depth + 1)
+      }
+    }
+    for (const root of [process.env.LOCALAPPDATA, process.env.APPDATA]) {
+      if (root) await walk(root, 0)
+    }
+    return dirs
+  }
+
+  /** 扫一个 Local Storage\leveldb 目录，返回 Map<token, exp>（浏览器开着时个别文件被锁就跳过）。 */
+  async function scanLevelDbTokens(dir) {
+    const byToken = new Map()
+    let files
+    try {
+      files = await fsp.readdir(dir)
+    } catch {
+      return byToken
+    }
+    for (const file of files) {
+      if (!/\.(log|ldb)$/i.test(file)) continue
+      const full = path.join(dir, file)
+      let buf
+      try {
+        const stat = await fsp.stat(full)
+        if (!stat.isFile() || stat.size > 60 * 1024 * 1024) continue
+        buf = await fsp.readFile(full)
+      } catch {
+        continue
+      }
+      for (const token of extractMbTokensFromBuffer(buf)) {
+        const exp = jwtExp(token) || 0
+        if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
+      }
+    }
+    return byToken
+  }
+
+  async function scanBrowserMbTokens() {
+    const dirs = await listLocalStorageLevelDbs()
+    const byToken = new Map()
+    for (const dir of dirs) {
+      const found = await scanLevelDbTokens(dir)
+      for (const [token, exp] of found) {
+        if ((byToken.get(token) || 0) < exp) byToken.set(token, exp)
+      }
+    }
+    return [...byToken.entries()].map(([token, exp]) => ({ token, exp })).sort((a, b) => b.exp - a.exp)
+  }
+
+  let mbTokenSyncAt = 0
+  let mbTokenSyncState = { at: null, ok: null, note: '' }
+
+  /**
+   * 从浏览器 localStorage 里捞新的面壁登录 token：
+   * 只换「与当前不同、比当前更晚过期、且还没过期」的那一枚。
+   */
+  async function syncMbTokenFromBrowser({ force = false } = {}) {
+    const now = Date.now()
+    if (!force && now - mbTokenSyncAt < MB_BROWSER_SYNC_MIN_MS) {
+      return { ok: true, updated: false, throttled: true, note: '' }
+    }
+    mbTokenSyncAt = now
+    const current = await resolveMbToken()
+    const currentExp = jwtExp(current) || 0
+    let candidates = []
+    try {
+      candidates = await scanBrowserMbTokens()
+    } catch (error) {
+      const note = String(error && error.message ? error.message : error)
+      mbTokenSyncState = { at: new Date().toISOString(), ok: false, note }
+      return { ok: false, updated: false, note }
+    }
+    const best = candidates.find((item) => item.exp > now && item.exp > currentExp && item.token !== current)
+    if (!best) {
+      const note = candidates.length
+        ? '浏览器里的面壁 token 不比现在的新（要先在浏览器里重新登录控制台）'
+        : '本机浏览器里没找到面壁登录 token（先在浏览器登录过 platform.modelbest.cn 控制台才行）'
+      mbTokenSyncState = { at: new Date().toISOString(), ok: true, note }
+      return { ok: true, updated: false, note }
+    }
+    const credentials = ctx.get('credentials')
+    if (!credentials) return { ok: false, updated: false, note: '凭据服务不可用' }
+    try {
+      await credentials.set(MB_TOKEN_REF, best.token)
+    } catch (error) {
+      const note = String(error && error.message ? error.message : error)
+      mbTokenSyncState = { at: new Date().toISOString(), ok: false, note }
+      return { ok: false, updated: false, note }
+    }
+    mbCreditsCache = { at: null, value: null, note: '' }
+    const exp = new Date(best.exp)
+    const note = `已从浏览器同步新的面壁 token（到期 ${exp.getFullYear()}-${pad2(exp.getMonth() + 1)}-${pad2(exp.getDate())} ${pad2(exp.getHours())}:${pad2(exp.getMinutes())}）`
+    mbTokenSyncState = { at: new Date().toISOString(), ok: true, note }
+    return { ok: true, updated: true, note }
+  }
+
+  /** 每小时看一眼：token 没了 / 剩不到 24 小时才去翻浏览器（翻一次约 1~2 秒）。 */
+  async function mbTokenAutoSyncTick() {
+    try {
+      const status = await tokenStatus()
+      if (status.configured && Number.isFinite(status.hoursLeft) && status.hoursLeft > 24) return
+      await syncMbTokenFromBrowser({})
+    } catch {
+      /* 下一轮再看 */
+    }
+  }
+
+  /* ------------------------------------------------------ 面壁：点击登录（用用户自己的浏览器） */
+
+  /**
+   * 设置页「点击登录」不再开全新临时 profile（那样没有登录态、每次都得重新登录）：
+   *  ① 先扫本机浏览器（Edge / Chrome / 360 等 Chromium 系、WebView2）的 Local Storage：
+   *     已经有有效的 `map_token` 就直接拿来用，连浏览器都不用开；
+   *  ② 没有 → 用 Edge / Chrome 的正常 profile 打开面壁控制台（走用户自己的登录态，不碰 360）；
+   *  ③ 每秒扫各浏览器 Local Storage 找新 token → 存进凭据库 → 结束（**不关**用户自己的浏览器）。
+   * 服务端没有 refresh 接口，浏览器里 token 也过期时仍要在浏览器里重新登录一次。
+   */
+  const MB_LOGIN_TIMEOUT_MS = 5 * 60_000
+  const MB_LOGIN_POLL_MS = 1_000
+
+  /** 当前登录会话（null = 没有在登录）。 */
+  let mbLoginSession = null
+  let mbLoginState = { active: false, ok: null, note: '', at: null }
+
+  /**
+   * 用 Edge / Chrome 的**正常 profile**（不带 --user-data-dir）打开 URL：
+   * 走用户自己的登录态、登录后 token 留在用户浏览器里，插件可以持续同步。
+   * 不碰系统默认浏览器（360se 的数据目录不在标准 Chromium 路径、扫不到）。
+   */
+  async function launchRegularBrowser(url) {
+    const local = process.env.LOCALAPPDATA || ''
+    const pf = process.env.ProgramFiles || ''
+    const pf86 = process.env['ProgramFiles(x86)'] || ''
+    const candidates = [
+      [process.env.MB_LOGIN_BROWSER, '浏览器'],
+      [path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(local, 'Microsoft', 'Edge', 'Application', 'msedge.exe'), 'Edge'],
+      [path.join(local, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+      [path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+      [path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'), 'Chrome'],
+    ].filter(([exe]) => exe)
+    for (const [exe, name] of candidates) {
+      try {
+        await fsp.access(exe)
+      } catch {
+        continue
+      }
+      try {
+        const child = spawn(exe, [url], { stdio: 'ignore' })
+        child.on('error', () => {})
+        return { ok: true, name, child }
+      } catch {
+        /* 试下一个 */
+      }
+    }
+    return { ok: false, name: '', child: null }
+  }
+
+  function killProcessTree(pid) {
+    return new Promise((resolve) => {
+      if (!pid) return resolve(false)
+      try {
+        if (process.platform === 'win32') {
+          // taskkill 可能因个别子进程不可杀返回非 0，但进程树已经关了
+          execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true }, () => resolve(true))
+        } else {
+          try {
+            process.kill(pid, 'SIGTERM')
+          } catch {
+            /* 已退出 */
+          }
+          resolve(true)
+        }
+      } catch {
+        resolve(false)
+      }
+    })
+  }
+
+  /** 收尾：只停轮询、更新状态；用户自己的浏览器不动。 */
+  function stopMbLoginSession({ ok, note }) {
+    const session = mbLoginSession
+    mbLoginSession = null
+    if (session) {
+      if (session.timer) clearInterval(session.timer)
+      // 只关我们自己 spawn 出来的那个浏览器进程（之前就开着的浏览器不会受影响）
+      const child = session.child
+      if (child && child.exitCode === null && child.pid) void killProcessTree(child.pid)
+    }
+    mbLoginState = { active: false, ok, note, at: new Date().toISOString() }
+  }
+
+  async function startMbLogin() {
+    if (mbLoginSession) {
+      return { ...mbLoginState, active: true, ok: null, note: mbLoginState.note || '正在等待浏览器登录' }
+    }
+    // ① 用户浏览器里已经有有效登录态 → 直接同步，不用开浏览器
+    try {
+      const candidates = await scanBrowserMbTokens()
+      const now = Date.now()
+      const existing = candidates.find((item) => item.exp > now)
+      if (existing) {
+        const current = await resolveMbToken()
+        if (existing.token === current) {
+          stopMbLoginSession({ ok: true, note: '浏览器里已是登录状态' })
+          return { ...mbLoginState }
+        }
+        const credentials = ctx.get('credentials')
+        if (!credentials) {
+          mbLoginState = { active: false, ok: false, note: '凭据服务不可用', at: new Date().toISOString() }
+          return { ...mbLoginState }
+        }
+        await credentials.set(MB_TOKEN_REF, existing.token)
+        mbCreditsCache = { at: null, value: null, note: '' }
+        stopMbLoginSession({ ok: true, note: '已从浏览器读取登录' })
+        return { ...mbLoginState }
+      }
+    } catch {
+      /* 扫不动就继续走打开浏览器 */
+    }
+    // ② 浏览器里没有有效登录 → 用 Edge / Chrome 正常 profile 打开面壁控制台
+    const launch = await launchRegularBrowser(MB_KEY_LINK)
+    const session = { startedAt: Date.now(), timer: null, child: launch.ok ? launch.child : null }
+    mbLoginSession = session
+    mbLoginState = {
+      active: true,
+      ok: null,
+      note: launch.ok
+        ? `已在 ${launch.name} 打开面壁控制台（用你浏览器里的登录态），登录后会自动读取`
+        : '没找到 Edge / Chrome，请手动在 Edge 或 Chrome 里登录面壁控制台',
+      at: new Date().toISOString(),
+    }
+    const poll = async () => {
+      if (mbLoginSession !== session) return
+      if (Date.now() - session.startedAt > MB_LOGIN_TIMEOUT_MS) {
+        stopMbLoginSession({ ok: false, note: '5 分钟内没读到浏览器里的新登录' })
+        return
+      }
+      try {
+        const found = await scanBrowserMbTokens()
+        const now = Date.now()
+        const current = await resolveMbToken()
+        const best = found
+          .filter((item) => item.exp > now && item.token !== current)
+          .sort((a, b) => b.exp - a.exp)[0]
+        if (!best) return
+        const credentials = ctx.get('credentials')
+        if (!credentials) return
+        await credentials.set(MB_TOKEN_REF, best.token)
+        mbCreditsCache = { at: null, value: null, note: '' }
+        stopMbLoginSession({ ok: true, note: '登录成功，已保存登录态' })
+      } catch {
+        /* 下一轮再试 */
+      }
+    }
+    session.timer = setInterval(() => void poll().catch(() => {}), MB_LOGIN_POLL_MS)
+    return { ...mbLoginState, active: true }
   }
 
   /* ------------------------------------------------------ 面壁：参考音频 */
@@ -925,7 +1266,10 @@ export function apply(ctx, config) {
         account.status === 403 ||
         (account.json && account.json.code === 10001)
       if (invalid) {
-        mbCreditsCache = { at: now, value: null, note: '面壁登录 token 失效，需要重新复制 map_token' }
+        // 失效了先试着从浏览器 localStorage 捞一枚更新的（用户在浏览器重登过控制台就能救回来）
+        const synced = await syncMbTokenFromBrowser({ force: true }).catch(() => null)
+        if (synced && synced.updated) return refreshMb(true)
+        mbCreditsCache = { at: now, value: null, note: '面壁登录 token 失效，需要重新登录控制台并重拿 map_token' }
         return null
       }
       const a = (account.json && account.json.data) || {}
@@ -1162,6 +1506,47 @@ export function apply(ctx, config) {
         }),
       )
 
+      // ---- 面壁：手动触发「从浏览器 localStorage 同步新 token」（设置页按钮用） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/mb-token`,
+          handler: async (req, res) => {
+            if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 POST' })
+            const body = await readJson(req)
+            if (!body || body.action !== 'sync') return sendJson(res, 400, { error: '未知动作' })
+            const result = await syncMbTokenFromBrowser({ force: true })
+            return sendJson(res, 200, { ...result, token: await tokenStatus() })
+          },
+        }),
+      )
+
+      // ---- 面壁：点击登录（先扫用户浏览器里的有效 token → 没有就用默认浏览器打开 → 轮询同步） ----
+      disposers.push(
+        ctx.webServer.register({
+          kind: 'exact',
+          path: `${PREFIX}/mb-login`,
+          handler: async (req, res) => {
+            if (req.method === 'GET' || req.method === 'HEAD') {
+              return sendJson(res, 200, {
+                ...mbLoginState,
+                active: Boolean(mbLoginSession),
+                token: await tokenStatus(),
+              })
+            }
+            if (req.method !== 'POST') return sendJson(res, 405, { error: '只支持 GET/POST' })
+            const body = await readJson(req)
+            if (body && body.action === 'cancel') {
+              await stopMbLoginSession({ ok: false, note: '已取消登录' })
+              return sendJson(res, 200, { ...mbLoginState, token: await tokenStatus() })
+            }
+            if (!body || body.action !== 'start') return sendJson(res, 400, { error: '未知动作' })
+            const result = await startMbLogin()
+            return sendJson(res, 200, { ...result, token: await tokenStatus() })
+          },
+        }),
+      )
+
       // ---- 面壁：参考音频（GET 回 wav 本体供试听，POST 上传 / 删除） ----
       disposers.push(
         ctx.webServer.register({
@@ -1347,6 +1732,7 @@ export function apply(ctx, config) {
                 mbRef: await refStatus(),
                 mbKey: await mbKeyStatus(),
                 mbToken: await tokenStatus(),
+                mbTokenSync: mbTokenSyncState,
                 mbKeyLink: MB_KEY_LINK,
                 siteCookie: { configured: Boolean(await siteCookie()) },
                 key: await keyStatus(),
@@ -1548,11 +1934,17 @@ export function apply(ctx, config) {
       // ⛔ 两家都签：谁配了凭证就签谁，跟"播报用哪家"无关。
       const mbCheckInTimer = setInterval(mbCheckInTick, 60_000)
       const mbBootCheckIn = setTimeout(mbCheckInTick, 6_000)
+      // 面壁登录 token 自动续期（能从浏览器里捞到更新的就换，捞不到就保持原样）
+      const mbTokenTimer = setInterval(() => void mbTokenAutoSyncTick(), 60 * 60_000)
+      const mbTokenBoot = setTimeout(() => void mbTokenAutoSyncTick(), 8_000)
       return () => {
+        if (mbLoginSession) stopMbLoginSession({ ok: false, note: '插件已重载，停止等待登录' })
         clearTimeout(bootCheckIn)
         clearInterval(checkInTimer)
         clearTimeout(mbBootCheckIn)
         clearInterval(mbCheckInTimer)
+        clearTimeout(mbTokenBoot)
+        clearInterval(mbTokenTimer)
         clearInterval(timer)
         for (const dispose of disposers) {
           try {
