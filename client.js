@@ -257,11 +257,6 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function toNumber(value, fallback) {
-      const parsed = Number(value)
-      return Number.isFinite(parsed) ? parsed : fallback
-    }
-
     function errText(error) {
       if (!error) return '未知错误'
       return error.message ? error.message : String(error)
@@ -398,7 +393,6 @@ window.__ModuleLoader__.load({
     const MB_KEY_LINK = 'https://platform.modelbest.cn/console/login?ref=E63D6923'
 
     function VoiceSettings() {
-      const [loaded, setLoaded] = React.useState(false)
       const [tab, setTab] = React.useState(VENDOR_BREEZE)
 
       // 两家共用
@@ -451,6 +445,13 @@ window.__ModuleLoader__.load({
       const [mbChecking, setMbChecking] = React.useState(false)
       const fileRef = React.useRef(null)
       const mbSyncingRef = React.useRef(false)
+      // 自动保存：普通字段合并后防抖提交；Key / Cookie 这类凭据单独防抖、失焦立刻存
+      const autoTimerRef = React.useRef(null)
+      const pendingRef = React.useRef({})
+      const saveChainRef = React.useRef(Promise.resolve())
+      const keyTimerRef = React.useRef(null)
+      const cookieTimerRef = React.useRef(null)
+      const mbKeyTimerRef = React.useRef(null)
 
       const applyState = React.useCallback((data) => {
         if (!data) return
@@ -482,7 +483,7 @@ window.__ModuleLoader__.load({
       }, [])
 
       const postConfig = React.useCallback(
-        async (patch) => {
+        async (patch, { apply = true } = {}) => {
           const response = await fetch(`${PREFIX}/config`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -490,7 +491,7 @@ window.__ModuleLoader__.load({
           })
           const data = await response.json().catch(() => ({}))
           if (!response.ok) throw new Error(data && data.error ? data.error : `HTTP ${response.status}`)
-          applyState(data)
+          if (apply) applyState(data)
           return data
         },
         [applyState],
@@ -618,7 +619,6 @@ window.__ModuleLoader__.load({
             applyState(data)
             // 打开设置页时先落在正在用的那家 TAB 上
             setTab(data && data.vendor === VENDOR_MB ? VENDOR_MB : VENDOR_BREEZE)
-            setLoaded(true)
           })
           .catch((err) => {
             if (!alive) return
@@ -637,44 +637,133 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [refreshCredits, refreshMb])
 
-      async function save() {
-        setBusy(true)
-        setStatus('')
+      // 所有自动保存都串成一条链，保证同一字段快速连续改动时按顺序落盘，不被乱序响应覆盖。
+      function chainSave(task) {
+        const run = saveChainRef.current.then(task, task)
+        saveChainRef.current = run.catch(() => {})
+        return run
+      }
+
+      async function flushSave() {
+        if (autoTimerRef.current) {
+          clearTimeout(autoTimerRef.current)
+          autoTimerRef.current = null
+        }
+        const patch = pendingRef.current
+        pendingRef.current = {}
+        if (!patch || Object.keys(patch).length === 0) return
         setError('')
         try {
-          const body = {
-            enabled,
-            maxChars: toNumber(maxChars, 20),
-            audioTags,
-            vendor,
-            voiceId: voiceId.trim(),
-            modelId: modelId.trim(),
-            instructions: instructions.trim(),
-            speed: toNumber(speed, 1),
-            volume: toNumber(volume, 0.9),
-            autoCheckIn,
-            checkInAt,
-            mbModel: mbModel.trim(),
-            mbInstructions: mbInstructions.trim(),
-            mbBase: mbBase.trim(),
-            mbAutoCheckIn,
-            mbCheckInAt,
-          }
-          if (keyInput.trim()) body.apiKey = keyInput.trim()
-          if (siteCookieInput.trim()) body.siteCookie = siteCookieInput.trim()
-          const wantsMbKey = Boolean(mbKeyInput.trim())
-          if (wantsMbKey) body.mbApiKey = mbKeyInput.trim()
-          await postConfig(body)
-          setKeyInput('')
-          setSiteCookieInput('')
-          setMbKeyInput('')
-          setStatus('已保存')
+          await chainSave(() => postConfig(patch, { apply: false }))
+          setStatus('已自动保存')
         } catch (err) {
-          setError(`保存失败：${errText(err)}`)
-        } finally {
-          setBusy(false)
+          setError(`自动保存失败：${errText(err)}`)
         }
       }
+
+      // 普通字段：改完稍等一下再提交，途中连续改动会合并成一次请求；失焦时立刻落盘。
+      function scheduleSave(patch, delay = 400) {
+        pendingRef.current = { ...pendingRef.current, ...patch }
+        if (autoTimerRef.current) clearTimeout(autoTimerRef.current)
+        autoTimerRef.current = setTimeout(() => {
+          autoTimerRef.current = null
+          void flushSave()
+        }, delay)
+      }
+
+      // 开关 / 时间 / 下拉这类离散改动：立即保存，不等防抖。
+      function saveNow(patch) {
+        pendingRef.current = { ...pendingRef.current, ...patch }
+        void flushSave()
+      }
+
+      async function saveSecret(timerRef, patch, onDone) {
+        if (timerRef.current) {
+          clearTimeout(timerRef.current)
+          timerRef.current = null
+        }
+        setError('')
+        try {
+          const data = await chainSave(() => postConfig(patch, { apply: false }))
+          onDone(data)
+          setStatus('已自动保存')
+        } catch (err) {
+          setError(`自动保存失败：${errText(err)}`)
+        }
+      }
+
+      function queueSecret(timerRef, value, run, delay = 800) {
+        if (timerRef.current) clearTimeout(timerRef.current)
+        const text = value.trim()
+        if (!text) {
+          timerRef.current = null
+          return
+        }
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null
+          void run(text)
+        }, delay)
+      }
+
+      function submitKey(text) {
+        return saveSecret(keyTimerRef, { apiKey: text }, (data) => {
+          if (data && data.key) setKeyState(data.key)
+          setKeyInput((current) => (current.trim() === text ? '' : current))
+        })
+      }
+
+      function onKeyInputChange(value) {
+        setKeyInput(value)
+        queueSecret(keyTimerRef, value, submitKey)
+      }
+
+      function flushKeyInput() {
+        const text = keyInput.trim()
+        if (text) void submitKey(text)
+      }
+
+      function submitMbKey(text) {
+        return saveSecret(mbKeyTimerRef, { mbApiKey: text }, (data) => {
+          if (data && data.mbKey) setMbKeyState(data.mbKey)
+          setMbKeyInput((current) => (current.trim() === text ? '' : current))
+        })
+      }
+
+      function onMbKeyInputChange(value) {
+        setMbKeyInput(value)
+        queueSecret(mbKeyTimerRef, value, submitMbKey)
+      }
+
+      function flushMbKeyInput() {
+        const text = mbKeyInput.trim()
+        if (text) void submitMbKey(text)
+      }
+
+      function submitCookie(text) {
+        return saveSecret(cookieTimerRef, { siteCookie: text }, (data) => {
+          if (data && data.siteCookie) setSiteCookieState(data.siteCookie)
+          setSiteCookieInput((current) => (current.trim() === text ? '' : current))
+        })
+      }
+
+      function onCookieInputChange(value) {
+        setSiteCookieInput(value)
+        queueSecret(cookieTimerRef, value, submitCookie)
+      }
+
+      function flushCookieInput() {
+        const text = siteCookieInput.trim()
+        if (text) void submitCookie(text)
+      }
+
+      React.useEffect(
+        () => () => {
+          for (const ref of [autoTimerRef, keyTimerRef, cookieTimerRef, mbKeyTimerRef]) {
+            if (ref.current) clearTimeout(ref.current)
+          }
+        },
+        [],
+      )
 
       // 只改一小块配置（清 Key、切厂家这种）：统一走这里，失败只落红字，不炸整块设置页
       async function runPatch(patch, okText, failText) {
@@ -794,8 +883,9 @@ window.__ModuleLoader__.load({
         try {
           const text = await navigator.clipboard.readText()
           if (text && text.trim()) {
-            setSiteCookieInput(text.trim())
-            setStatus('已从剪贴板读入，记得点「保存」')
+            const value = text.trim()
+            setSiteCookieInput(value)
+            await submitCookie(value)
           } else setError('剪贴板是空的')
         } catch (err) {
           setError(`读剪贴板失败：${errText(err)}（可以手动粘贴）`)
@@ -976,7 +1066,12 @@ window.__ModuleLoader__.load({
             type: 'text',
             style: css.input,
             value: voiceId,
-            onChange: (event) => setVoiceId(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setVoiceId(value)
+              scheduleSave({ voiceId: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: DEFAULT_VOICE_ID,
             spellCheck: false,
           }),
@@ -998,7 +1093,12 @@ window.__ModuleLoader__.load({
             type: 'text',
             style: css.input,
             value: modelId,
-            onChange: (event) => setModelId(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setModelId(value)
+              scheduleSave({ modelId: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: DEFAULT_MODEL_ID,
             spellCheck: false,
           }),
@@ -1011,7 +1111,12 @@ window.__ModuleLoader__.load({
           h('textarea', {
             style: { ...css.input, minHeight: '62px', resize: 'vertical', lineHeight: '1.5' },
             value: instructions,
-            onChange: (event) => setInstructions(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setInstructions(value)
+              scheduleSave({ instructions: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: '例：语气轻快、俏皮，像跟熟人随口聊天，句子短。',
             spellCheck: false,
           }),
@@ -1037,7 +1142,13 @@ window.__ModuleLoader__.load({
             step: 0.05,
             style: { ...css.input, minWidth: '88px', width: '88px' },
             value: speed,
-            onChange: (event) => setSpeed(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setSpeed(value)
+              const n = Number(value)
+              if (value !== '' && Number.isFinite(n) && n >= 0.5 && n <= 2) scheduleSave({ speed: n })
+            },
+            onBlur: () => void flushSave(),
             'aria-label': '语速',
           }),
         ),
@@ -1057,7 +1168,13 @@ window.__ModuleLoader__.load({
             step: 0.05,
             style: { ...css.input, minWidth: '88px', width: '88px' },
             value: volume,
-            onChange: (event) => setVolume(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setVolume(value)
+              const n = Number(value)
+              if (value !== '' && Number.isFinite(n) && n >= 0.01 && n <= 2) scheduleSave({ volume: n })
+            },
+            onBlur: () => void flushSave(),
             'aria-label': '音量',
           }),
         ),
@@ -1070,7 +1187,8 @@ window.__ModuleLoader__.load({
             type: 'password',
             style: css.input,
             value: keyInput,
-            onChange: (event) => setKeyInput(event.target.value),
+            onChange: (event) => onKeyInputChange(event.target.value),
+            onBlur: () => flushKeyInput(),
             placeholder: keyState.configured ? `已保存 ${keyState.masked}（留空则不改）` : '粘贴 Breeze API Key',
             spellCheck: false,
             autoComplete: 'off',
@@ -1128,7 +1246,11 @@ window.__ModuleLoader__.load({
               type: 'checkbox',
               style: css.check,
               checked: autoCheckIn,
-              onChange: (event) => setAutoCheckIn(Boolean(event.target.checked)),
+              onChange: (event) => {
+                const checked = Boolean(event.target.checked)
+                setAutoCheckIn(checked)
+                saveNow({ autoCheckIn: checked })
+              },
               'aria-label': '每天定时自动签到',
             }),
           ),
@@ -1150,7 +1272,11 @@ window.__ModuleLoader__.load({
               style: { ...css.input, minWidth: 0, width: '110px', opacity: autoCheckIn ? 1 : 0.5 },
               value: checkInAt,
               disabled: !autoCheckIn,
-              onChange: (event) => setCheckInAt(event.target.value || '08:01'),
+              onChange: (event) => {
+                const value = event.target.value || '08:01'
+                setCheckInAt(value)
+                saveNow({ checkInAt: value })
+              },
               'aria-label': '每天自动签到的时刻',
             }),
           ),
@@ -1161,7 +1287,8 @@ window.__ModuleLoader__.load({
             h('textarea', {
               style: { ...css.input, minHeight: '54px', resize: 'vertical', fontFamily: 'monospace', fontSize: '12px' },
               value: siteCookieInput,
-              onChange: (event) => setSiteCookieInput(event.target.value),
+              onChange: (event) => onCookieInputChange(event.target.value),
+              onBlur: () => flushCookieInput(),
               placeholder: siteCookieState.configured
                 ? '已保存 Cookie（重新粘贴会覆盖）'
                 : '粘贴整段 Cookie：name=value; name2=value2',
@@ -1259,7 +1386,8 @@ window.__ModuleLoader__.load({
             type: 'password',
             style: css.input,
             value: mbKeyInput,
-            onChange: (event) => setMbKeyInput(event.target.value),
+            onChange: (event) => onMbKeyInputChange(event.target.value),
+            onBlur: () => flushMbKeyInput(),
             placeholder: mbKeyState.configured ? '已保存（留空则不改）' : '粘贴面壁 API Key',
             spellCheck: false,
             autoComplete: 'off',
@@ -1298,7 +1426,12 @@ window.__ModuleLoader__.load({
             type: 'text',
             style: css.input,
             value: mbModel,
-            onChange: (event) => setMbModel(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setMbModel(value)
+              scheduleSave({ mbModel: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: DEFAULT_MB_MODEL,
             spellCheck: false,
           }),
@@ -1311,7 +1444,12 @@ window.__ModuleLoader__.load({
           h('textarea', {
             style: { ...css.input, minHeight: '62px', resize: 'vertical', lineHeight: '1.5' },
             value: mbInstructions,
-            onChange: (event) => setMbInstructions(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setMbInstructions(value)
+              scheduleSave({ mbInstructions: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: '例：语气轻快、俏皮，像跟熟人随口聊天，句子短。',
             spellCheck: false,
           }),
@@ -1325,7 +1463,12 @@ window.__ModuleLoader__.load({
             type: 'text',
             style: css.input,
             value: mbBase,
-            onChange: (event) => setMbBase(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setMbBase(value)
+              scheduleSave({ mbBase: value })
+            },
+            onBlur: () => void flushSave(),
             placeholder: DEFAULT_MB_BASE,
             spellCheck: false,
           }),
@@ -1468,7 +1611,11 @@ window.__ModuleLoader__.load({
               type: 'checkbox',
               style: css.check,
               checked: mbAutoCheckIn,
-              onChange: (event) => setMbAutoCheckIn(Boolean(event.target.checked)),
+              onChange: (event) => {
+                const checked = Boolean(event.target.checked)
+                setMbAutoCheckIn(checked)
+                saveNow({ mbAutoCheckIn: checked })
+              },
               'aria-label': '面壁每天定时自动签到',
             }),
           ),
@@ -1486,7 +1633,11 @@ window.__ModuleLoader__.load({
               style: { ...css.input, minWidth: 0, width: '110px', opacity: mbAutoCheckIn ? 1 : 0.5 },
               value: mbCheckInAt,
               disabled: !mbAutoCheckIn,
-              onChange: (event) => setMbCheckInAt(event.target.value || '00:01'),
+              onChange: (event) => {
+                const value = event.target.value || '00:01'
+                setMbCheckInAt(value)
+                saveNow({ mbCheckInAt: value })
+              },
               'aria-label': '面壁每天自动签到的时刻',
             }),
           ),
@@ -1538,7 +1689,11 @@ window.__ModuleLoader__.load({
             type: 'checkbox',
             style: css.check,
             checked: enabled,
-            onChange: (event) => setEnabled(Boolean(event.target.checked)),
+            onChange: (event) => {
+              const checked = Boolean(event.target.checked)
+              setEnabled(checked)
+              saveNow({ enabled: checked })
+            },
             'aria-label': '开启语音播报',
           }),
         ),
@@ -1561,7 +1716,13 @@ window.__ModuleLoader__.load({
             max: 200,
             style: { ...css.input, minWidth: '88px', width: '88px' },
             value: maxChars,
-            onChange: (event) => setMaxChars(event.target.value),
+            onChange: (event) => {
+              const value = event.target.value
+              setMaxChars(value)
+              const n = Number(value)
+              if (value !== '' && Number.isFinite(n) && n >= 1 && n <= 200) scheduleSave({ maxChars: Math.floor(n) })
+            },
+            onBlur: () => void flushSave(),
             'aria-label': '每轮最多字数',
           }),
         ),
@@ -1582,7 +1743,11 @@ window.__ModuleLoader__.load({
             type: 'checkbox',
             style: css.check,
             checked: audioTags,
-            onChange: (event) => setAudioTags(Boolean(event.target.checked)),
+            onChange: (event) => {
+              const checked = Boolean(event.target.checked)
+              setAudioTags(checked)
+              saveNow({ audioTags: checked })
+            },
             'aria-label': '允许音频标签',
           }),
         ),
@@ -1619,15 +1784,14 @@ window.__ModuleLoader__.load({
           { style: { ...css.row, justifyContent: 'flex-start', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
           h(
             'button',
-            { type: 'button', style: css.button, disabled: busy || !loaded, onClick: () => void save() },
-            busy ? '保存中…' : '保存',
-          ),
-          h(
-            'button',
             { type: 'button', style: css.button, disabled: trying, onClick: () => void preview() },
             trying ? '试听中…' : '试听一句',
           ),
-          h('span', { style: css.small }, `试听按 ${tab === VENDOR_MB ? '面壁' : 'Breeze'} 合成，顺手把播报厂家切过去`),
+          h(
+            'span',
+            { style: css.small },
+            `改动会自动保存 · 试听按 ${tab === VENDOR_MB ? '面壁' : 'Breeze'} 合成，顺手把播报厂家切过去`,
+          ),
         ),
         status ? h('div', { style: css.ok }, status) : null,
         error ? h('div', { style: css.bad }, error) : null,
