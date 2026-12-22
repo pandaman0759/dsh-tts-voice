@@ -31,6 +31,9 @@ const REF_DIR_NAME = 'dsh-tts-voice'
 const REF_FILE = 'modelbest-ref.wav'
 /** 面壁签到按北京时间 00:00 换天（Breeze 是 08:00），所以默认 00:01 补一次。 */
 const MB_DEFAULT_CHECK_IN_AT = '00:01'
+/** Breeze 站点每天 08:00 开放签到，默认 08:01 补一次；HH:mm 校验共用这个正则。 */
+const DEFAULT_CHECK_IN_AT = '08:01'
+const CHECK_IN_AT_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
 
 /** Breeze 单个请求的硬上限（未审批账号 1000 字符）。 */
 const MAX_REQUEST_CHARS = 900
@@ -864,7 +867,10 @@ export function apply(ctx, config) {
 
   // ---------------------------------------------------------------- tool
 
-  if (ctx.tools) {
+  // ⚠️ DSH 的 `ctx.tools.register(tool)` 只收一个参数，没有 `when` 选项（写了会被静默忽略，工具永远挂在工具表里）。
+  //    开关改动会经 configEditor 重启本插件（apply 重新跑一遍），所以在这里按当前设置决定注不注册：
+  //    关闭时 voice_say 直接不注册，模型根本看不到这个工具；打开后重启会重新注册回来。
+  if (ctx.tools && settings().enabled) {
     ctx.effect(() =>
       ctx.tools.register(
         {
@@ -948,7 +954,6 @@ export function apply(ctx, config) {
             return { ok: true, queued: true, spoken: raw, visibleChars, overLimit }
           },
         },
-        { when: () => settings().enabled },
       ),
     )
   }
@@ -1017,8 +1022,7 @@ export function apply(ctx, config) {
 
   // 站点每天按北京时间早八点开放签到，所以默认在 08:01 补一次。
   // 启动检查只在「已经过点」时才签，没到点就交给每分钟的定时判定。
-  const DEFAULT_CHECK_IN_AT = '08:01'
-  const CHECK_IN_AT_RE = /^([01]\d|2[0-3]):([0-5]\d)$/
+  // （DEFAULT_CHECK_IN_AT / CHECK_IN_AT_RE 在文件顶部声明：settings() 会用到，apply 里过早调用不能踩 TDZ。）
   // 签到失败后至少隔这么久再试，避免站点没开放时每分钟打一次接口。
   const CHECK_IN_RETRY_MS = 15 * 60_000
 
